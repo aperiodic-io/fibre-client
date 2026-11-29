@@ -234,6 +234,13 @@ impl Batch {
         bytes.get(6..6 + n)
     }
 
+    /// The writer a batch's bytes name, from its header alone, as `stream_of`.
+    pub fn writer_of(bytes: &[u8]) -> Option<&[u8]> {
+        let at = 6 + Batch::stream_of(bytes)?.len();
+        let n = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
+        bytes.get(at + 2..at + 2 + n)
+    }
+
     /// Parses and fully validates (checksum, structure, bounds) a batch.
     pub fn parse(bytes: Bytes) -> Result<Batch> {
         ensure!(bytes.len() <= MAX_BATCH_BYTES, "batch too large");
@@ -1011,6 +1018,45 @@ pub enum Control {
         max: u32,
         incarnation: u64,
     },
+    /// An owner of the stream taking over at `epoch` asks this node for its copy
+    /// (`owned::Copy::promise`): answered as `ControlResp::Copy`, the node fenced at the epoch.
+    /// An owner asks each of the stream's nodes itself; none passes it on.
+    Promise {
+        stream: String,
+        epoch: u64,
+    },
+    /// The owner of `epoch` writes to this node: it takes the owner's `log` (runs of (owner
+    /// epoch, first sequence number): `owned::Copy::accept`), then stores `batch`, a batch of
+    /// the owner log of its run's epoch, on this node alone. Answered as `ControlResp::Copy`.
+    Own {
+        stream: String,
+        epoch: u64,
+        log: Vec<(u64, u64)>,
+        /// ponytail: a batch in JSON is an array of numbers; a binary frame if owned appends'
+        /// bytes on the wire come to matter
+        #[serde(default)]
+        batch: Option<Vec<u8>>,
+    },
+    /// This node's copy of an owned stream, promising nothing: `ControlResp::Copy`.
+    Owned {
+        stream: String,
+    },
+}
+
+/// The writer of an owned stream's logs: one log a owner epoch, `(stream, OWNER, epoch)`,
+/// whose sequence numbers are the stream's. Only `Control::Own` writes them.
+pub const OWNER: &str = "__owner";
+
+/// Why a node refused an owner (`Control::Promise`, `Control::Own`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refused {
+    /// The node is fenced at this epoch: a newer owner took over.
+    Fenced(u64),
+    /// The stream is deleted below this epoch (its floor).
+    Deleted(u64),
+    /// The owner's runs are not a log, or its batch is not of the log they name.
+    Malformed,
 }
 
 /// A cursor within one stream: (writer, epoch, next sequence) per writer log. A sequence of
@@ -1113,6 +1159,16 @@ pub enum ControlResp {
     /// good; else this node does not hold all of it (another may).
     Event {
         gone: bool,
+    },
+    /// A node's copy of an owned stream (`Control::Promise`, `Own`, `Owned`): its fence, its
+    /// log's runs, and how far it holds the log without a gap. `refused`: why it refused the
+    /// owner, and the copy is as it was.
+    Copy {
+        fence: u64,
+        log: Vec<(u64, u64)>,
+        held: u64,
+        #[serde(default)]
+        refused: Option<Refused>,
     },
 }
 
@@ -1508,6 +1564,22 @@ mod tests {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        /// Why: a node refuses a plain append to an owner log by the writer its header names
+        /// (`Batch::writer_of`), before it parses the batch: read wrong, a zombie's batch
+        /// passes as another writer's, or another writer's is refused. Of any batch, the
+        /// header names the writer it parses with; cut anywhere, it names none it does not
+        /// hold.
+        #[test]
+        fn a_batch_s_header_names_its_writer(stream in "[a-z/]{1,40}", writer in "[_a-z]{1,40}", cut in any::<prop::sample::Index>()) {
+            let log = LogId { stream, writer, epoch: 7 };
+            let b = Batch::encode(&log, 3, &[(1, b"e")]).unwrap();
+            prop_assert_eq!(Batch::writer_of(&b), Some(log.writer.as_bytes()));
+            let n = cut.index(6 + 2 + log.stream.len() + log.writer.len());
+            prop_assert_eq!(Batch::writer_of(&b[..n]), None);
+        }
+    }
 
     /// Why: a connection's writer encodes the frames it sends into one buffer. A frame that
     /// reserved a multiple of its body held that many times each batch it sent in memory.
