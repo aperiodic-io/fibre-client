@@ -385,6 +385,13 @@ impl RpcClient {
                                 if let Some(tx) = sub {
                                     let _ = tx.send(f).await;
                                 }
+                            } else {
+                                // a feed's answer to a change of it (`Kind::SubscribeMany`), in
+                                // order with its pushes
+                                let tx = subs.lock().get(&f.req_id).cloned();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(f).await;
+                                }
                             }
                         }
                         Ok(None) => break,
@@ -429,17 +436,30 @@ impl RpcClient {
         body: bytes::Bytes,
         buffer: usize,
     ) -> Result<mpsc::Receiver<Frame>> {
+        Ok(self.feed(kind, body, buffer).await?.1)
+    }
+
+    /// `subscribe`, with the feed's req_id, on which `again` sends it more (a change of a feed
+    /// of several streams: `Kind::SubscribeMany`). Its answers come with its pushes.
+    pub async fn feed(
+        &self,
+        kind: Kind,
+        body: bytes::Bytes,
+        buffer: usize,
+    ) -> Result<(u64, mpsc::Receiver<Frame>)> {
         if self.is_closed() {
             bail!("connection closed");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(buffer);
         self.subs.lock().insert(id, tx);
-        self.tx
-            .send(Frame::new(kind, id, body))
-            .await
-            .map_err(|_| anyhow!("connection closed"))?;
-        Ok(rx)
+        self.again(Frame::new(kind, id, body)).await?;
+        Ok((id, rx))
+    }
+
+    /// Sends a frame on a feed's req_id (`feed`).
+    pub async fn again(&self, f: Frame) -> Result<()> {
+        (self.tx.send(f).await).map_err(|_| anyhow!("connection closed"))
     }
 
     /// A request and its answer; the node's `Kind::Error` answer is an error here.

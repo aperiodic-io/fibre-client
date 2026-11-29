@@ -665,10 +665,12 @@ pub enum Kind {
     /// answer: only a peer sends one.
     Raft = 11,
     /// A live feed of a set of streams (#273), JSON `SubscribeMany`: sent first to open it, then on
-    /// its req_id to change the set. Answered by a `ControlResp` frame (JSON `FeedChanged`) for
-    /// each change, in order with the feed's `Push` frames (one raw batch each, which names its
-    /// stream). A node of a version before it refuses the frame (an unknown kind), never
-    /// serves it as a feed of every stream.
+    /// its req_id to change the set. Each change is answered by `ControlResp` frames (JSON
+    /// `FeedChanged`), in order with the feed's `Push` frames (one raw batch each, which names
+    /// its stream): in parts, one from the node the feed is on for its own streams and one from
+    /// each node that carries some of the others, each part naming its streams. A node of a
+    /// version before it refuses the frame (an unknown kind), never serves it as a feed of
+    /// every stream.
     SubscribeMany = 12,
 }
 

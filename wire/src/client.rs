@@ -357,6 +357,20 @@ impl MeshClient {
         c.subscribe(Kind::Subscribe, body, 1024).await
     }
 
+    /// Opens a feed of a set of streams on one node (`Kind::SubscribeMany`), on a connection of
+    /// its own, and returns it with the feed's req_id, on which `RpcClient::again` changes the
+    /// set, and the node's frames: its answers and its pushes, as it sent them.
+    pub async fn subscribe_many_raw(
+        &self,
+        node: usize,
+        first: &SubscribeMany,
+    ) -> Result<(Arc<RpcClient>, u64, tokio::sync::mpsc::Receiver<Frame>)> {
+        let c = self.dial(node).await?;
+        let body = Bytes::from(serde_json::to_vec(first)?);
+        let (id, rx) = c.feed(Kind::SubscribeMany, body, 1024).await?;
+        Ok((c, id, rx))
+    }
+
     /// Opens a live feed of `stream` on one node from `cursor` (empty: the stream's start):
     /// every batch a cursor read from there gives, then every batch after, per writer log in
     /// sequence (`Subscribe::cursor`). `Tail::cursor` is the position after the last batch
