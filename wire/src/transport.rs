@@ -14,6 +14,14 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use tokio_rustls::rustls::sign::CertifiedKey;
 
+/// The sockets a node listens and dials with: the kernel's, or under the `sim` feature (a
+/// simulation's build only, never shipped) turmoil's simulated network, so that nodes run in
+/// one process on one seed (`crates/cluster/tests/sim.rs`).
+#[cfg(not(feature = "sim"))]
+pub use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "sim")]
+pub use turmoil::net::{TcpListener, TcpStream};
+
 /// `host:port` and whether it is dialed with TLS, checked when parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addr {
@@ -89,7 +97,7 @@ pub fn trust(ca: &Path) -> Result<()> {
 /// and, for `tls://`, the handshake.
 pub async fn connect(addr: &Addr, timeout: Duration) -> Result<RpcClient> {
     let dial = async {
-        let s = tokio::net::TcpStream::connect(addr.at.as_str()).await?;
+        let s = TcpStream::connect(addr.at.as_str()).await?;
         s.set_nodelay(true)?;
         if !addr.tls {
             let (r, w) = s.into_split();

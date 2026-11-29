@@ -6,7 +6,12 @@ license = "Apache-2.0"
 version = "0.1.0"
 rust-version = "1.90"
 
+[features]
+# The simulation's sockets (`transport`): dev-only, for `crates/cluster/tests/sim.rs`.
+sim = ["dep:turmoil"]
+
 [dependencies]
+turmoil = { version = "0.7.2", optional = true }
 precog-extents = { path = "../extents" }
 anyhow = "1"
 bytes = "1"
@@ -31,7 +36,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 
 [lints.rust]
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(shuttle)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(shuttle)", "cfg(tokio_unstable)"] }
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"

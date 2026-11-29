@@ -9,7 +9,8 @@ use crate::transport::Addr;
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// The node a request that starts at node `start` of `n` asks `i`-th: `start`, then each
 /// other node once.

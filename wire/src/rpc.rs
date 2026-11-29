@@ -317,6 +317,8 @@ pub struct RpcClient {
     subs: Subs,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
+    /// Frames read off the connection so far (`heard`).
+    heard: Arc<AtomicU64>,
     /// The connection's writer and reader: a client dropped closes its connection both ways
     /// (a reader left running would keep a feed, and the node's task that feeds it).
     tasks: [tokio::task::AbortHandle; 2],
@@ -336,6 +338,7 @@ impl RpcClient {
         let pending: Pending = Default::default();
         let subs: Subs = Default::default();
         let closed = Arc::new(AtomicBool::new(false));
+        let heard = Arc::new(AtomicU64::new(0));
         let writer = {
             let closed = closed.clone();
             tokio::spawn(async move {
@@ -348,12 +351,17 @@ impl RpcClient {
         let reader = {
             let pending = pending.clone();
             let subs = subs.clone();
-            let closed = closed.clone();
+            let (closed, heard) = (closed.clone(), heard.clone());
             tokio::spawn(async move {
                 let mut r = r;
                 let mut buf = BytesMut::new();
                 loop {
-                    match read_frame(&mut r, &mut buf).await {
+                    let read = read_frame(&mut r, &mut buf).await;
+                    heard.fetch_add(
+                        read.as_ref().is_ok_and(|f| f.is_some()) as u64,
+                        Ordering::Relaxed,
+                    );
+                    match read {
                         Ok(Some(f)) if f.kind == Kind::Push => {
                             let id = f.req_id;
                             let tx = subs.lock().get(&id).cloned();
@@ -397,12 +405,19 @@ impl RpcClient {
             subs,
             next_id: AtomicU64::new(1),
             closed,
+            heard,
             tasks: [writer.abort_handle(), reader.abort_handle()],
         }
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// How many frames have come over the connection: one that brought none while a request
+    /// timed out has stalled, for all its holder can tell (a node's peer link: `peer_raw`).
+    pub fn heard(&self) -> u64 {
+        self.heard.load(Ordering::Relaxed)
     }
 
     /// Opens a server-push stream: sends one request and returns the
@@ -671,6 +686,50 @@ mod props {
         };
         let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
         closed.expect("the connection outlives its client");
+    }
+
+    /// Why: a holder tells a connection that stalled (a flow a middlebox forgot drops every
+    /// segment, and the kernel gives up on it only after minutes of retransmits) from a slow
+    /// request by whether anything came over it meanwhile (`heard`): every frame read counts,
+    /// an answer and a feed's push alike, and a request that times out counts nothing.
+    #[tokio::test(start_paused = true)]
+    async fn every_frame_read_is_heard_and_a_timed_out_request_is_not() {
+        use tokio::io::AsyncWriteExt;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(ours);
+        let client = RpcClient::start(Box::new(r), Box::new(w));
+        // the far end answers "answer", pushes twice on "push", and says nothing else
+        let (mut r, mut w) = tokio::io::split(theirs);
+        tokio::spawn(async move {
+            let (mut buf, mut out) = (BytesMut::new(), BytesMut::new());
+            while let Ok(Some(f)) = read_frame(&mut r, &mut buf).await {
+                let (kind, n) = match &f.body[..] {
+                    b"answer" => (Kind::ControlResp, 1),
+                    b"push" => (Kind::Push, 2),
+                    _ => continue,
+                };
+                for _ in 0..n {
+                    Frame::new(kind, f.req_id, bytes::Bytes::new()).encode_into(&mut out);
+                }
+                w.write_all(&out).await.unwrap();
+                out.clear();
+            }
+        });
+        let t = Duration::from_millis(100);
+        let ask =
+            |body: &'static [u8]| client.raw(Kind::Control, bytes::Bytes::from_static(body), t);
+        ask(b"silent").await.unwrap_err();
+        assert_eq!(client.heard(), 0, "a timeout is nothing heard");
+        ask(b"answer").await.unwrap();
+        assert_eq!(client.heard(), 1);
+        let mut rx = client
+            .subscribe(Kind::Subscribe, bytes::Bytes::from_static(b"push"), 8)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            rx.recv().await.unwrap();
+        }
+        assert_eq!(client.heard(), 3, "a feed's pushes are heard");
     }
 
     fn read_all(bytes: Vec<u8>, sizes: Vec<usize>) -> (Vec<Frame>, Result<()>) {
