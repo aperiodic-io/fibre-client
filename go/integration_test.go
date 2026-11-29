@@ -20,9 +20,10 @@ import (
 )
 
 type cluster struct {
-	addrs []string
-	token string
-	procs map[int]*exec.Cmd
+	addrs    []string
+	token    string
+	procs    map[int]*exec.Cmd
+	bin, dir string
 }
 
 func (c *cluster) kill(i int) {
@@ -39,10 +40,10 @@ func nodeBinary(t *testing.T) string {
 		t.Fatalf("PRECOG_NODE=%s: %v", bin, err) // CI sets it: never skip there
 	}
 	if bin == "" {
-		bin = "../target/release/precog-node"
+		bin = "../../target/release/precog-node" // precog's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no precog-node at %s (set PRECOG_NODE: the binary is in ghcr.io/aperiodic-io/precog at /usr/local/bin/precog-node)", bin)
+		t.Skipf("no precog-node at %s (in precog: cargo build --release -p precog-mesh --bin precog-node; else set PRECOG_NODE: the binary is in ghcr.io/aperiodic-io/precog at /usr/local/bin/precog-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs
@@ -91,49 +92,55 @@ func startCluster(t *testing.T, up ...int) *cluster {
 	if err := json.Unmarshal(b, &cf); err != nil {
 		t.Fatal(err)
 	}
-	c := &cluster{addrs: cf.Nodes, token: cf.Token, procs: map[int]*exec.Cmd{}}
+	c := &cluster{addrs: cf.Nodes, token: cf.Token, procs: map[int]*exec.Cmd{}, bin: bin, dir: dir}
 	t.Cleanup(func() {
 		for i := range c.procs {
 			c.kill(i)
 		}
 	})
 	for _, i := range up {
-		path := filepath.Join(dir, fmt.Sprintf("node-%d.json", i))
-		var cfg map[string]any
-		b, _ := os.ReadFile(path)
-		if err := json.Unmarshal(b, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
-		b, _ = json.Marshal(cfg)
-		if err := os.WriteFile(path, b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		log, _ := os.Create(filepath.Join(dir, fmt.Sprintf("n%d.log", i)))
-		cmd := exec.Command(bin, "serve", "--config", path, "--threads", "2")
-		cmd.Env = append(os.Environ(), "RUST_LOG=warn")
-		cmd.Stdout, cmd.Stderr = log, log
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		c.procs[i] = cmd
-	}
-	for _, i := range up {
-		addr := strings.TrimPrefix(c.addrs[i], "tcp://")
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			conn, err := net.Dial("tcp", addr)
-			if err == nil {
-				conn.Close()
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("node %d not listening: %v", i, err)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+		c.start(t, i, nil)
 	}
 	return c
+}
+
+// start starts node i (its config edited by `edit`, if given) and waits until it listens.
+func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
+	path := filepath.Join(c.dir, fmt.Sprintf("node-%d.json", i))
+	var cfg map[string]any
+	b, _ := os.ReadFile(path)
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
+	if edit != nil {
+		edit(cfg)
+	}
+	b, _ = json.Marshal(cfg)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log, _ := os.Create(filepath.Join(c.dir, fmt.Sprintf("n%d.log", i)))
+	cmd := exec.Command(c.bin, "serve", "--config", path, "--threads", "2")
+	cmd.Env = append(os.Environ(), "RUST_LOG=warn")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	c.procs[i] = cmd
+	addr := strings.TrimPrefix(c.addrs[i], "tcp://")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.Dial("tcp", addr)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node %d not listening: %v", i, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func connect(t *testing.T, c *cluster) *Client {
@@ -337,5 +344,108 @@ func TestLatestOnACompactedStream(t *testing.T) {
 	}
 	if len(es) != 2 || got["k1"] != v2 || got["k2"] != "w" {
 		t.Fatalf("latest: %v", got)
+	}
+}
+
+// A stream whose producers and readers try node `i` first.
+func streamOn(t *testing.T, cl *Client, i int) string {
+	for n := range 1000 {
+		s := fmt.Sprintf("s%d", n)
+		if cl.preferred(s) == i {
+			return s
+		}
+	}
+	t.Fatal("no stream prefers node", i)
+	return ""
+}
+
+// Why: a node just started on an empty disk, before repair, answers a read with nothing
+// (the codebase audit of 2026-11-27, finding 3). The reader took that for the end, and a
+// drain stopped short of an event the other nodes held, acknowledged. An empty page is the
+// end only when none of the stream's nodes has more: as the Rust reader does.
+func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
+	c := startCluster(t, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	stream := streamOn(t, cl, 0)
+	p := cl.Producer(stream, "w")
+	p.Send(1, []byte("id"), []byte("acknowledged"))
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// node 0 is back, empty, and repairs only in an hour
+	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
+	r, err := cl.Consumer(ctx, stream, "", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := drain(t, ctx, r, 1<<20)
+	if len(got) != 1 || string(got[0].Payload) != "acknowledged" {
+		t.Fatalf("read %d events: %+v", len(got), got)
+	}
+}
+
+// Why: a writer that starts again begins a log of a new epoch, and a reader's cursor names
+// every log it read: past a node's cap of them (MAX_CURSOR_LOGS) every read was refused
+// (#131). A reader folds the epochs every node fences, as the Rust reader does (#133): the
+// cursor keeps a mark and the logs not read to their end, and reads on from it.
+func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	stream := "restarts"
+	// (on every node before Sync returns: a node fences an epoch once it holds a later one, and
+	// one that has not yet taken the newest start's batch, an ack's 2 copies of 3 aside, keeps
+	// the start before it open, unfolded; the fold is right to leave it)
+	start := func() *Producer {
+		p := cl.Producer(stream, "w")
+		p.copies = 3
+		return p
+	}
+	for i := range 20 {
+		p := start()
+		p.Send(uint64(i), []byte(fmt.Sprint(i)), []byte(fmt.Sprint(i)))
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Millisecond) // (a new epoch: the clock's)
+	}
+	r := cl.ConsumerAt(stream, Cursor{})
+	if got := drain(t, ctx, r, 1<<20); len(got) != 20 {
+		t.Fatalf("read %d of 20", len(got))
+	}
+	if n := len(r.Cursor()); n != 20 {
+		t.Fatalf("a cursor of %d logs before the fold", n)
+	}
+	if err := r.fold(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(r.Cursor()); n > 2 {
+		t.Fatalf("a cursor of %d logs after the fold: %v", n, r.Cursor())
+	}
+	// it reads on: nothing of the folded epochs again, and the writer's next start
+	p := start()
+	p.Send(20, []byte("20"), []byte("20"))
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	again := cl.ConsumerAt(stream, r.Cursor())
+	got := drain(t, ctx, again, 1<<20)
+	if len(got) != 1 || string(got[0].Payload) != "20" {
+		t.Fatalf("read on from the fold: %+v", got)
+	}
+	// a cursor kept that long (a group's, a checkpoint's) is folded before it is read from
+	long := r.Cursor()
+	for e := range uint64(foldAt) {
+		long[Log{"w", 1 + e}] = 0 // (epochs no node holds: at their end)
+	}
+	late := cl.ConsumerAt(stream, long)
+	if got := drain(t, ctx, late, 1<<20); len(got) != 1 || string(got[0].Payload) != "20" {
+		t.Fatalf("read from a long cursor: %+v", got)
+	}
+	if n := len(late.Cursor()); n > 2 {
+		t.Fatalf("a cursor of %d logs after a poll", n)
 	}
 }

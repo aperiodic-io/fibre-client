@@ -1,0 +1,29 @@
+[package]
+name = "precog-wire"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking, extents reader and low-level client shared by precog-mesh and precog-client"
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+rust-version = "1.90"
+
+[dependencies]
+precog-extents = { path = "../extents" }
+anyhow = "1"
+bytes = "1"
+crc32c = "0.6"
+futures = "0.3"
+lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+precog-extents = { path = "../extents", features = ["sessions"] }
+proptest = "1"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

@@ -8,18 +8,12 @@ repository = "https://github.com/aperiodic-io/precog-client"
 rust-version = "1.90"
 
 [dependencies]
+precog-extents = { path = "extents" }
+precog-wire = { path = "wire" }
 anyhow = "1"
 bytes = "1"
-crc32c = "0.6"
-futures = "0.3"
-lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
-parking_lot = "0.12"
-ring = "0.17"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
@@ -28,8 +22,23 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 testkit = []
 
 [dev-dependencies]
-precog-client = { path = ".", features = ["testkit"] }
+parking_lot = "0.12"
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[[test]]
+name = "sdk"
+required-features = ["testkit"]
+
+[[test]]
+name = "model"
+required-features = ["testkit"]
+
+[[test]]
+name = "smoke"
+required-features = ["testkit"]
+
+[workspace]
+exclude = ["codec", "extents", "wire"]

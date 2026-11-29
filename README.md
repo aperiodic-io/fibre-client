@@ -1,7 +1,11 @@
 # precog-client
 
+> Mirrored from [aperiodic-io/precog](https://github.com/aperiodic-io/precog) `clients/`; open
+> issues and pull requests there.
+
 Open-source clients for [Precog](https://github.com/aperiodic-io/precog)'s native protocol, in
-Rust and Go:
+Rust and Go (the TypeScript and Python SDKs, `typescript/` and `python/`, reach a tenant's
+gateway over HTTP, with the event codec in `codec/`):
 
 - **Producers** batch the events of one writer log. Each event carries a dedup key, so two
   producer replicas' copies of an event are stored once. An append is durable on two nodes,
@@ -37,6 +41,48 @@ c.commit().await?;
 
 `precog_client::{LogId, Addr, Cursor}` are the types a caller keeps: a writer log's id, a node
 address and a reader's position. `placement::nodes_of` is the placement every node computes.
+
+### Agents: mailboxes, request/reply, sessions and checkpoints
+
+Conventions over the calls above (`precog_client::agent`), with no protocol of their own:
+
+```rust
+use precog_client::agent::{self, Checkpoint, Message};
+
+// a mailbox: a stream per agent, read through the agent's group, so it waits while the agent is away
+let mut inbox = client.mailbox("acme", "a1").await?; // acme/agents/a1/inbox, group "a1"
+
+// request/reply: the correlation id is the event's dedup id, so a request sent again is stored once
+let mut p = client.producer(&agent::inbox("acme", "a1"), "requester");
+p.message(&Message { id: "r-1".into(), reply_to: "acme/agents/me/replies".into(), body: body.into() });
+p.sync().await?;
+// at the agent: for each request m, a producer on m.reply_to sends m.reply(answer)
+let answer = client.consumer_at("acme/agents/me/replies", Default::default()).reply("r-1").await?;
+
+// a session: an input and an output stream, each followed from a cursor
+let (input, output) = agent::session("acme", "s1"); // acme/sessions/s1/{in,out}
+
+// checkpoint plus tail: after handling a poll, keep its cursor on a compacted stream...
+let mut cp = client.producer("acme/agents/checkpoints", "agent-s1");
+cp.checkpoint("s1", &Checkpoint { stream: input.clone(), cursor: c.cursor().clone(), state });
+cp.sync().await?;
+// ...and on a restart, go on from the newest one
+let c = match client.restore("acme/agents/checkpoints", "s1").await? {
+    Some(cp) => client.consumer_at(&cp.stream, cp.cursor),
+    None => client.consumer_at(&input, Default::default()),
+};
+```
+
+- The checkpoint stream is compacted, which the nodes' config names
+  (`"streams": {"acme/agents/checkpoints": {"compacted": true}}`); one holds many agents'
+  checkpoints, a key each.
+- A checkpoint's cursor is after the whole poll it was taken at: checkpoint between polls. The
+  events after it are read again after a crash, so give what the agent writes for them a dedup
+  id (`Message::reply` keeps the request's).
+- No request timeout: that needs scheduled messages, which the broker does not have. Bound the
+  wait yourself (`tokio::time::timeout`). `Consumer::reply` passes over replies to other ids:
+  one reply stream per requester and a request at a time, or decode (`Message::decode`) and
+  match the ids yourself.
 
 ### Tests against real nodes: the `testkit` feature
 
@@ -98,8 +144,10 @@ cd go && PRECOG_NODE=/path/to/precog-node go test ./...
 
 The code comes from Precog's own SDK (`crates/client`) and the client side of its node crate:
 wire formats, RPC, transport, chunking, extents and placement. Nothing of the node itself is
-included. A change to the protocol is made in Precog first; this repository then follows the
-commit whose image it tests against.
+included. This repository is precog's `clients/` folder (and `crates/extents`, the codec's
+dependency, as `extents/`), mirrored on every push to precog's main: a change is made there, in
+the pull request of the protocol change it follows, and precog's CI tests these clients against
+the node built from the same commit.
 
 ## License
 

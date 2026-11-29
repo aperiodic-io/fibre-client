@@ -5,8 +5,10 @@
 //     on 2 nodes. A stream's producers all prefer the same node (xxh3(stream) % nodes), so two
 //     producer replicas' copies of an event meet one dedup index. A failed append is retried
 //     with the same bytes on the next node, which is idempotent.
-//   - Consumer: reads a stream from a cursor that is valid on every node, failing over between
-//     nodes; starts at a committed position, the beginning, the end or a time; commits.
+//   - Consumer: reads a stream from a cursor that is valid on every node, from the stream's
+//     nodes (an empty page is the end only when none of them has more); folds the epochs of a
+//     writer that started again; starts at a committed position, the beginning, the end or a
+//     time; commits.
 //   - Client.Latest: a compacted stream's newest value of every key.
 package precog
 
@@ -37,6 +39,19 @@ const (
 
 	rpcTimeout     = 1500 * time.Millisecond
 	appendDeadline = 30 * time.Second
+
+	// maxCursorLogs is the most writer logs a node takes in a cursor (proto's MAX_CURSOR_LOGS).
+	maxCursorLogs = 4096
+	// folded is a cursor's mark: this epoch of the writer and every one below it are read.
+	folded = ^uint64(0)
+	// A cursor this long is folded before a read (Consumer.fold); a shorter one costs no
+	// request. From foldNear, close to what a node takes, a fold is tried before every read,
+	// at most once a foldRetry (crates/client's FOLD_AT, FOLD_NEAR, FOLD_RETRY).
+	foldAt    = maxCursorLogs / 4
+	foldNear  = maxCursorLogs - foldAt
+	foldRetry = time.Second
+	// nodesAge is how long a consumer reads from the stream's nodes it was told of.
+	nodesAge = 10 * time.Second
 )
 
 // DedupKey is a dedup id as it travels: its 8-byte xxh3 (an empty id stays empty: never
@@ -77,6 +92,20 @@ func (c Cursor) wire() *wireCursor {
 		return w[i].Writer < w[j].Writer || w[i].Writer == w[j].Writer && w[i].Epoch < w[j].Epoch
 	})
 	return &w
+}
+
+// position is where c is in log l: its entry, else folded if a later epoch of the writer is
+// the cursor's mark (store's position).
+func position(c Cursor, l Log) (uint64, bool) {
+	if s, ok := c[l]; ok {
+		return s, true
+	}
+	for m, s := range c {
+		if m.Writer == l.Writer && m.Epoch > l.Epoch && s == folded {
+			return folded, true
+		}
+	}
+	return 0, false
 }
 
 func cursorFromWire(w wireCursor) Cursor {
@@ -400,7 +429,8 @@ func (cl *Client) Consumer(ctx context.Context, stream, group string, start Star
 
 // ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to.
 func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
-	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, node: cl.preferred(stream)}
+	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, node: cl.preferred(stream),
+		foldAt: foldAt, foldAfter: time.Now()}
 	for l, s := range cursor {
 		c.cursor[l] = s
 	}
@@ -444,6 +474,192 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 	return r.entries(), nil
 }
 
+// nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
+// has them: their indexes here. A node this client was not given is left out.
+func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int, error) {
+	asked, r, err := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
+	if err != nil {
+		return nil, err
+	}
+	if r.Op != "nodes" {
+		return nil, fmt.Errorf("precog: unexpected %s response", r.Op)
+	}
+	var its []int
+	for _, m := range r.Nodes {
+		if m.Addr == "" { // (the node itself, under its config's list)
+			its = append(its, asked)
+			continue
+		}
+		for i, a := range cl.addrs {
+			if "tcp://"+a == m.Addr {
+				its = append(its, i)
+			}
+		}
+	}
+	if len(its) == 0 {
+		return nil, fmt.Errorf("precog: no node of stream %q is one this client has", stream)
+	}
+	return its, nil
+}
+
+// readers is the nodes a consumer reads from, the one it last read from first: the stream's
+// nodes, or all `n` the client has if the cluster's nodes do not say which they are.
+func readers(its []int, err error, n, last int) []int {
+	if err != nil {
+		its = make([]int, n)
+		for i := range its {
+			its[i] = i
+		}
+	}
+	at := 0
+	for i, x := range its {
+		if x == last {
+			at = i
+			break
+		}
+	}
+	return append(append([]int(nil), its[at:]...), its[:at]...)
+}
+
+// ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
+// the stream's nodes. An error if one does not answer, or is of a version before it.
+func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
+	its, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(control{Op: "ends", Stream: stream})
+	if err != nil {
+		return nil, err
+	}
+	var out []ends
+	for _, node := range its {
+		f, err := cl.call(ctx, node, kindControl, body)
+		if err != nil {
+			return nil, err
+		}
+		if f.kind != kindControlResp {
+			return nil, fmt.Errorf("precog: a node's answer to ends is of frame kind %d", f.kind)
+		}
+		var r controlResp
+		if err := json.Unmarshal(f.body, &r); err != nil {
+			return nil, err
+		}
+		a, err := r.ends()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+// nextFold is when a consumer whose cursor is `n` long after a fold (`asked`: it was asked of
+// every node) folds next: at what length, and not before when.
+func nextFold(n int, asked bool, now time.Time) (int, time.Time) {
+	// (once it is longer: writers that each started once fold nothing)
+	step := foldAt / 16
+	if asked {
+		step = foldAt
+	}
+	after := now
+	if n >= foldNear {
+		after = now.Add(foldRetry)
+	}
+	return min(n+step, foldNear), after
+}
+
+// fold folds `cursor` by what each of the stream's nodes says (crates/client's fold; spec/
+// cursor/CursorBound.tla, Fold). Per writer, an epoch below the one every node fences below
+// takes no new batch; one the cursor, or retention, is at the end of on every node is read for
+// good. The newest of those it names becomes the writer's mark, and every epoch at or below it
+// is dropped from the cursor, or named at its position if it is not at its end.
+func fold(cursor Cursor, answers []ends) {
+	if len(answers) == 0 {
+		return
+	}
+	fence := map[string]uint64{}
+	for w, f := range answers[0].fences {
+		fence[w] = f
+	}
+	for _, a := range answers[1:] {
+		for w, f := range fence {
+			if x, ok := a.fences[w]; ok {
+				fence[w] = min(f, x)
+			} else {
+				delete(fence, w)
+			}
+		}
+	}
+	for writer, f := range fence {
+		done := func(l Log) bool {
+			at, _ := position(cursor, l)
+			if at == folded {
+				return true
+			}
+			for _, a := range answers {
+				if te, ok := a.logs[l]; ok && max(at, te[0]) < te[1] {
+					return false
+				}
+			}
+			return true
+		}
+		var below []Log
+		for l := range cursor {
+			if l.Writer == writer && l.Epoch < f {
+				below = append(below, l)
+			}
+		}
+		sort.Slice(below, func(i, j int) bool { return below[i].Epoch < below[j].Epoch })
+		// (the newest it names at its end, its old mark too: a fold only if it drops a log)
+		var mark uint64
+		have, drops := false, false
+		for _, l := range below {
+			if done(l) {
+				mark, have = l.Epoch, true
+				drops = drops || cursor[l] != folded
+			}
+		}
+		if !have || !drops {
+			continue
+		}
+		logs := map[Log]bool{}
+		for l := range cursor {
+			if l.Writer == writer && l.Epoch <= mark {
+				logs[l] = true
+			}
+		}
+		for _, a := range answers {
+			for l := range a.logs {
+				if l.Writer == writer && l.Epoch <= mark {
+					logs[l] = true
+				}
+			}
+		}
+		at := map[Log]*uint64{}
+		for l := range logs {
+			if !done(l) {
+				p, _ := position(cursor, l)
+				at[l] = &p
+			} else {
+				at[l] = nil
+			}
+		}
+		for l, p := range at {
+			if p != nil {
+				cursor[l] = *p
+			} else {
+				delete(cursor, l)
+			}
+		}
+		// (a later mark of a fold when more nodes fenced more says it already)
+		m := Log{writer, mark}
+		if p, ok := position(cursor, m); !ok || p != folded {
+			cursor[m] = folded
+		}
+	}
+}
+
 // Producer appends events of one writer log in batches.
 type Producer struct {
 	cl       *Client
@@ -453,7 +669,16 @@ type Producer struct {
 	bytes    int
 	copies   byte
 	compress bool
-	inFlight []chan error // oldest first
+	inFlight []flight // oldest first
+	// the dedup ids of the batches in flight, and whether this producer sent any (Send with an id)
+	flying map[uint64]bool
+	dedups bool
+}
+
+// flight is a batch sent: its outcome, and the dedup ids it carried.
+type flight struct {
+	ack chan error
+	ids []uint64
 }
 
 // SetCompression turns payload compression (one lz4 block per batch, the default) on or off.
@@ -462,6 +687,7 @@ func (p *Producer) SetCompression(on bool) { p.compress = on }
 // Send buffers an event with its dedup id (live-ingestion's redpanda-dedup-key; empty: never
 // deduplicated), sent as its 8-byte hash. Flush sends it; flush when IsFull.
 func (p *Producer) Send(timeUs uint64, dedupID, payload []byte) {
+	p.dedups = p.dedups || len(dedupID) > 0
 	p.Put(timeUs, DedupKey(dedupID), payload)
 }
 
@@ -486,7 +712,25 @@ func (p *Producer) Flush(ctx context.Context) error {
 	if len(p.events) == 0 {
 		return nil
 	}
-	for len(p.inFlight) >= MaxInFlight {
+	// A node drops the copy of an id that reaches it second, and batches in flight reach it in
+	// any order: a batch that repeats an id of one in flight (the application's retry of an
+	// event) waits for it, so the first one sent is the one kept and the events stay in the
+	// order they were sent (spec/client/Retry.tla).
+	var ids []uint64
+	if p.dedups {
+		for _, e := range p.events {
+			if len(e.key) == 8 {
+				ids = append(ids, binary.LittleEndian.Uint64(e.key))
+			}
+		}
+	}
+	most := MaxInFlight
+	for _, id := range ids {
+		if p.flying[id] {
+			most = 1
+		}
+	}
+	for len(p.inFlight) >= most {
 		if err := p.waitOldest(ctx); err != nil {
 			return err
 		}
@@ -495,10 +739,16 @@ func (p *Producer) Flush(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if p.flying == nil {
+		p.flying = map[uint64]bool{}
+	}
+	for _, id := range ids {
+		p.flying[id] = true
+	}
 	ch := make(chan error, 1)
 	cl, node, copies := p.cl, p.cl.preferred(p.log.Stream), p.copies
 	go func() { ch <- cl.append(context.Background(), node, b, copies) }()
-	p.inFlight = append(p.inFlight, ch)
+	p.inFlight = append(p.inFlight, flight{ch, ids})
 	p.nextSeq += uint64(len(p.events))
 	p.events, p.bytes = nil, 0
 	return nil
@@ -519,7 +769,11 @@ func (p *Producer) Sync(ctx context.Context) error {
 
 func (p *Producer) waitOldest(ctx context.Context) error {
 	select {
-	case err := <-p.inFlight[0]:
+	case err := <-p.inFlight[0].ack:
+		// (its ids are in flight no longer, whatever became of it)
+		for _, id := range p.inFlight[0].ids {
+			delete(p.flying, id)
+		}
 		p.inFlight = p.inFlight[1:]
 		return err
 	case <-ctx.Done():
@@ -534,6 +788,12 @@ type Consumer struct {
 	group  string
 	cursor Cursor
 	node   int
+	// the length of cursor that is folded next (fold), and not before when (nextFold)
+	foldAt    int
+	foldAfter time.Time
+	// the nodes it reads from (readers), and until when they are good for (nodesAge)
+	nodes      []int
+	nodesUntil time.Time
 }
 
 // Poll returns the next events (about maxBytes of batches), per writer in sequence order;
@@ -549,28 +809,67 @@ func (c *Consumer) Poll(ctx context.Context, maxBytes uint32) ([]Event, error) {
 	}
 }
 
-// poll is one read: the events and the number of batches that came back.
+// poll is one read: the events and the number of batches that came back (none: no node had a
+// batch past the cursor).
 func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, error) {
+	// a cursor that names a log per writer start is folded before a node refuses it, and one
+	// that was kept that long (a group's, a checkpoint's) before it is read from
+	if now := time.Now(); len(c.cursor) >= c.foldAt && !now.Before(c.foldAfter) {
+		err := c.fold(ctx)
+		// (a node down holds the fold up, and a cursor over the cap its reads)
+		c.foldAt, c.foldAfter = nextFold(len(c.cursor), err == nil, now)
+	}
 	body, err := json.Marshal(control{Op: "read_cursor", Stream: c.stream, Cursor: c.cursor.wire(), MaxBytes: &maxBytes})
 	if err != nil {
 		return nil, 0, err
 	}
-	n := len(c.cl.addrs)
-	for i := range n {
-		node := (c.node + i) % n
-		var f frame
-		if f, err = c.cl.call(ctx, node, kindControl, body); err == nil {
-			if f.kind == kindBatches {
-				c.node = node
-				return c.take(f.body)
+	nodes := c.nodes
+	if nodes == nil || !time.Now().Before(c.nodesUntil) {
+		its, err := c.cl.nodesOf(ctx, c.stream, c.node)
+		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
+	}
+	// a node with nothing past the cursor may be behind (an acked batch is on 2 of 3): caught
+	// up only when none of the stream's nodes has more
+	var last error
+	answered := false
+	for _, node := range nodes {
+		f, err := c.cl.call(ctx, node, kindControl, body)
+		switch {
+		case err != nil:
+			last = err
+		case f.kind != kindBatches:
+			last = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
+		default:
+			answered = true
+			evs, batches, err := c.take(f.body)
+			if err != nil || batches > 0 {
+				c.node, c.nodes = node, nodes
+				return evs, batches, err
 			}
-			err = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
 		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return nil, 0, fmt.Errorf("precog: no node answered: %w", err)
+	// (a node that did not answer may be one the stream has left: asked for again)
+	c.nodes = nil
+	if last == nil {
+		c.nodes = nodes
+	}
+	if answered {
+		return nil, 0, nil
+	}
+	return nil, 0, fmt.Errorf("precog: no node answered: %w", last)
+}
+
+// fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing
+// folded, if one of them does not answer.
+func (c *Consumer) fold(ctx context.Context) error {
+	answers, err := c.cl.ends(ctx, c.stream)
+	if err == nil {
+		fold(c.cursor, answers)
+	}
+	return err
 }
 
 func (c *Consumer) take(body []byte) ([]Event, int, error) {

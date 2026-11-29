@@ -1,0 +1,12 @@
+//! Shared wire protocol, RPC framing, TLS transport, placement, chunking, cursor, extents
+//! reader, control-plane wire commands, and low-level mesh client.
+
+pub mod chunks;
+pub mod client;
+pub mod control;
+pub mod cursor;
+pub mod extents;
+pub mod placement;
+pub mod proto;
+pub mod rpc;
+pub mod transport;

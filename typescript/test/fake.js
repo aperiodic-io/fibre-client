@@ -1,0 +1,128 @@
+// The service's HTTP door as the tests need it (crates/gateway/src/http.rs is the real one):
+// streams in memory, a position that is an index, and the faults a network has.
+import http from 'node:http';
+
+const token = (i) => Buffer.from(String(i)).toString('base64url');
+const index = (t) => (t ? Number(Buffer.from(t, 'base64url').toString()) : 0);
+/** An epoch as the real door's: nanoseconds since 1970, past the integers a number holds. */
+export const EPOCH = 1795419701882271098n;
+// (JSON.stringify writes no bigint: the number's digits, as the door's serde_json writes it)
+const json = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? `@bigint@${x}` : x)).replace(/"@bigint@(\d+)"/g, '$1');
+
+function event(body, seq) {
+  const text = body.toString('utf8');
+  const e = { writer: 'http-fake', epoch: EPOCH, seq, time_us: 0 };
+  return Buffer.from(text).equals(body) ? { ...e, text } : { ...e, base64: body.toString('base64') };
+}
+
+/** Starts a door on a free port. `s.streams` is what it stores; `s.faults` are taken one an
+ *  append: '429' and '507' refuse it unstored, '503-stored' and 'reset-stored' store it and
+ *  lose the answer. `s.dropMid`: the next tail message is cut in half and the connection
+ *  with it. `s.drop()`: every open tail's connection goes. `s.mute`: a tail opened now hears nothing more.
+ *  `s.garble`: a tail's messages are not JSON. */
+export async function fake({ pageSize = 3 } = {}) {
+  const s = { streams: new Map(), keys: new Map(), key: 'good', faults: [], dropMid: false, appends: 0 };
+  const tails = new Map();
+  const page = (name, from) => {
+    const got = (s.streams.get(name) ?? []).slice(from, from + pageSize);
+    return { events: got.map((b, i) => event(b, from + i)), cursor: token(from + got.length) };
+  };
+  s.drop = () => tails.forEach((_, res) => res.destroy());
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://door');
+    const say = (status, v) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(json(v));
+    };
+    if (req.headers.authorization !== `Bearer ${s.key}`) return say(401, { error: "a tenant's token" });
+    if (u.pathname === '/v1/usage') return say(200, { requests: 1, appended_events: s.appends, appended_bytes: 0, read_bytes: 0, stored: null, stored_at_ms: 0, asked: u.search });
+    if (u.pathname === '/v1/streams') {
+      const prefix = u.searchParams.get('prefix') ?? 'acme/';
+      const after = u.searchParams.get('after') ?? '';
+      const limit = Number(u.searchParams.get('limit') ?? 100);
+      const names = [...s.streams.keys()].filter((n) => n.startsWith(prefix) && n > after).sort();
+      return say(200, { streams: names.slice(0, limit), more: names.length > limit });
+    }
+    const m = /^\/v1\/streams\/(.+?)(\/events|\/tail)?$/.exec(u.pathname);
+    if (!m) return say(404, { error: 'no such request' });
+    const name = decodeURIComponent(m[1]);
+    if (!name.startsWith('acme/')) return say(403, { error: `forbidden: ${name}` });
+    const from = index(u.searchParams.get('cursor') ?? req.headers['last-event-id']);
+    if (req.method === 'DELETE' && !m[2]) {
+      const fault = s.faults.shift();
+      if (fault === '429') return say(429, { error: 'over the rate: try again' });
+      s.streams.delete(name);
+      s.deletes = (s.deletes ?? 0) + 1;
+      if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+      return say(200, { deleted_below: EPOCH + 1n });
+    }
+    if (req.method === 'POST' && m[2] === '/events') {
+      const parts = [];
+      req.on('data', (c) => parts.push(c));
+      req.on('end', () => {
+        const fault = s.faults.shift();
+        if (fault === '429') return say(429, { error: 'over the append rate: try again' });
+        if (fault === '507') return say(507, { error: 'the tenant stores 9 of 5 bytes: delete streams' });
+        if (fault === '413') return say(413, { error: 'an event over 64 MiB' });
+        const events = s.streams.get(name) ?? [];
+        s.streams.set(name, events);
+        const body = Buffer.concat(parts);
+        if (req.headers['content-type'] === 'application/x-precog-extents') {
+          // an encoded event under its key (`s.keys`: key -> its bytes, as hex), one sequence
+          const key = req.headers['idempotency-key'];
+          const [writer, epoch, seq] = key.split(':');
+          const at = { writer, epoch: BigInt(epoch), seq: Number(seq), next_seq: Number(seq) + 1 };
+          const had = s.keys.get(key);
+          if (had !== undefined && had !== body.toString('hex')) return say(409, { error: 'the key names other bytes' });
+          if (had === undefined) {
+            s.keys.set(key, body.toString('hex'));
+            events.push(body);
+            s.appends++;
+          }
+          if (fault === 'reset-stored') return req.socket.destroy();
+          if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+          return say(200, at);
+        }
+        events.push(body);
+        s.appends++;
+        tails.forEach((pump) => pump());
+        if (fault === 'reset-stored') return req.socket.destroy();
+        if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+        say(200, { writer: 'http-fake', epoch: EPOCH, seq: events.length - 1 });
+      });
+      return;
+    }
+    if (req.method === 'GET' && m[2] === '/events') return say(200, page(name, from));
+    if (req.method === 'GET' && m[2] === '/tail') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': nothing new\n\n');
+      if (s.mute) return; // (a connection that died without saying so)
+      let at = from;
+      const pump = () => {
+        while (at < (s.streams.get(name) ?? []).length && !res.destroyed) {
+          const p = page(name, at);
+          at += p.events.length;
+          const message = s.garble ? 'id: x\ndata: {"events":\n\n' : `id: ${p.cursor}\ndata: ${json(p)}\n\n`;
+          if (s.dropMid) {
+            s.dropMid = false;
+            res.write(message.slice(0, message.length >> 1), () => res.destroy());
+            return;
+          }
+          res.write(message);
+        }
+      };
+      tails.set(res, pump);
+      res.on('close', () => tails.delete(res));
+      return pump();
+    }
+    say(404, { error: 'no such request' });
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  s.url = `http://127.0.0.1:${server.address().port}`;
+  s.close = () => {
+    s.drop();
+    server.closeAllConnections();
+    return new Promise((ok) => server.close(ok));
+  };
+  return s;
+}

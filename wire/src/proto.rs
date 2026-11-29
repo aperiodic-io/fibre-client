@@ -48,13 +48,13 @@ pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENTS_PER_BATCH: u32 = 65_536;
 pub const MAX_NAME: usize = 255;
-/// Most writer logs a cursor from the wire names (`Subscribe::cursor`, `Control::ReadCursor`):
-/// a feed holds its cursor for as long as it is open and a read copies it, an entry a log,
-/// and a feed is not counted by a node's admission. A stream has a writer log per producer
-/// and epoch (a handful for a session), so 4,096 is far above an honest reader's, and it
-/// bounds a feed's cursor to about a megabyte at the longest writer names. A reader of a
-/// stream with more names the logs it has read furthest in: a log its cursor does not name
-/// is read from its start.
+/// Most writer logs a cursor from the wire names (`Subscribe::cursor`, `Control::ReadCursor`,
+/// `Control::Commit`): a feed holds its cursor for as long as it is open and a read copies it,
+/// an entry a log, and a feed is not counted by a node's admission. A stream has a writer log
+/// per producer start, and a reader folds the epochs of a writer it has read to their end
+/// into one entry (`Consumer::fold`, spec/cursor/CursorBound.tla): its cursor names about a
+/// log per writer, so 4,096 is far above an honest reader's, and it bounds a feed's cursor to
+/// about a megabyte at the longest writer names.
 pub const MAX_CURSOR_LOGS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -481,6 +481,36 @@ impl Batch {
             .collect())
     }
 
+    /// Calls `f(seq, event_time_us, payload)` for each non-dropped event without allocating a
+    /// `Vec<Event>` or cloning `stream`/`writer` strings; an error if a compressed block is damaged.
+    pub fn visit_events(&self, mut f: impl FnMut(u64, u64, &[u8])) -> Result<()> {
+        let first = self.id.first_seq;
+        if let Some((off, raw_len)) = self.z {
+            let block = &self.bytes[off..self.bytes.len() - 4];
+            let raw = lz4_flex::block::decompress(block, raw_len as usize)
+                .context("damaged compressed block")?;
+            anyhow::ensure!(
+                raw.len() == raw_len as usize,
+                "compressed block has the wrong length"
+            );
+            let mut at = 0usize;
+            for (i, (t, _, n, dropped)) in self.columns().enumerate() {
+                let n = n as usize;
+                if !dropped {
+                    f(first + i as u64, t, &raw[at..at + n]);
+                }
+                at += n;
+            }
+            return Ok(());
+        }
+        for (i, (t, e)) in self.raw().enumerate() {
+            if let Some((_, p)) = e {
+                f(first + i as u64, t, p);
+            }
+        }
+        Ok(())
+    }
+
     /// `(time, key, payload)` of every event, `None` for a tombstone.
     fn raw(&self) -> impl Iterator<Item = RawEvent<'_>> + '_ {
         let mut c = &self.bytes[self.events_off..self.bytes.len() - 4];
@@ -683,6 +713,11 @@ pub fn decode_append(mut body: Bytes) -> Result<(u8, Bytes)> {
 }
 
 /// Replicate body: u32 origin node | batch
+/// A hand-off's copy (`Node::hand_off_stream`) is a replicate whose origin has this bit: its
+/// node takes it as repair takes a copy, not fenced (spec/cursor/CursorBound.tla, Repair). A
+/// node of a version before it refuses it (not its peer's id), and the hand-off is tried again.
+pub const HANDOFF: u32 = 1 << 31;
+
 pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
     let mut b = BytesMut::with_capacity(4 + batch.len());
     b.put_u32_le(origin);
@@ -755,6 +790,13 @@ impl Ack {
     pub fn confirms(&self, crc: u32, node: u32) -> bool {
         self.is_success() && self.crc == crc && self.nodes == 1 << node
     }
+}
+
+pub fn parse_frame_ack(f: &Frame) -> Result<Ack> {
+    if f.kind != Kind::Ack {
+        bail!("expected ack, got {:?}", f.kind);
+    }
+    Ack::decode(f.body.clone())
 }
 
 /// Storage key of a writer log: `u16 len | stream | u16 len | writer | u64 epoch`.
@@ -849,11 +891,20 @@ pub enum Control {
     },
     /// Run one anti-entropy pass against every peer now.
     Repair,
+    /// Reread every batch this node holds now, and restore each that does not read from a
+    /// peer holding the bytes this node acknowledged (`Node::scrub`; an operator's request).
+    Scrub,
     /// The stream's batches past `cursor`, answered as `Kind::Batches` (see `Store::read_cursor`).
     ReadCursor {
         stream: String,
         cursor: WireCursor,
         max_bytes: u32,
+    },
+    /// What a reader's fold goes by (`Store::ends`), from this node alone: answered as
+    /// `ControlResp::Ends`. A node of a version before it refuses it, and a reader folds
+    /// nothing while one of the stream's nodes does.
+    Ends {
+        stream: String,
     },
     /// A cursor at the first batch logged at or after `time_ms` (`u64::MAX`: the end).
     CursorAt {
@@ -905,6 +956,17 @@ pub enum Control {
     Stored {
         prefix: String,
     },
+    /// Admit `bytes` of the rate `key` names, at `rate` bytes a second: answered with how long
+    /// the append waits (`ControlResp::Admit`). One node counts a key for the cluster
+    /// (`Node::admit_rate`); `local`: asked by a node that found this one the first to answer,
+    /// counted here and asked of no other. For the cluster's and the peers' tokens only.
+    Admit {
+        key: String,
+        rate: u64,
+        bytes: u64,
+        #[serde(default)]
+        local: bool,
+    },
     /// A command of the control plane (`control::Command`): committed by the nodes' log before
     /// it is answered. For the cluster's own token only.
     Tenant {
@@ -951,7 +1013,9 @@ pub enum Control {
     },
 }
 
-/// A cursor within one stream: (writer, epoch, next sequence) per writer log.
+/// A cursor within one stream: (writer, epoch, next sequence) per writer log. A sequence of
+/// `store::FOLDED` is a fold: that epoch and every lower one of the writer the cursor does not
+/// name are read to their end (`store::position`).
 pub type WireCursor = Vec<(String, u64, u64)>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -966,8 +1030,23 @@ pub enum ControlResp {
         fetched: u64,
         errors: Vec<String>,
     },
+    /// `Control::Scrub`: the batches reread, how many did not read, how many of those were
+    /// restored, and why each other one was not.
+    Scrub {
+        checked: u64,
+        damaged: u64,
+        restored: u64,
+        errors: Vec<String>,
+    },
     Cursor {
         cursor: Option<WireCursor>,
+    },
+    /// `Control::Ends`: per writer log of the stream the node knows, (writer, epoch, where
+    /// retention took it to, one past the highest sequence it holds or has reserved); per
+    /// writer, the newest epoch it takes no batch below (`Store::ends`).
+    Ends {
+        ends: Vec<(String, u64, u64, u64)>,
+        newest: Vec<(String, u64)>,
     },
     Committed,
     Latest {
@@ -1000,6 +1079,11 @@ pub enum ControlResp {
         streams: u64,
         bytes: u64,
     },
+    /// How long an admitted append waits for its rate (`Control::Admit`); None: longer than
+    /// an append may wait, and nothing was counted.
+    Admit {
+        wait_ns: Option<u64>,
+    },
     /// A stream's nodes (`Control::Nodes`). The node that answers knows its own address only
     /// from a list it adopted: under its config's list its `addr` is empty, and it is the
     /// address the asker reached it at.
@@ -1011,6 +1095,12 @@ pub enum ControlResp {
         nodes: Vec<Member>,
         #[serde(flatten)]
         rules: Rules,
+        /// The node has followed every peer of the list and handed off what it took from it
+        /// (`placement.json`'s `handed_off`): the control plane's leader replaces a node only
+        /// while every other answers so (`Node::replace`). A node of a version without it
+        /// says nothing, which is false.
+        #[serde(default)]
+        settled: bool,
     },
     /// Whether the node took the list it was sent (it did not if its own is as new).
     Placed {
@@ -1075,7 +1165,19 @@ impl ControlResp {
             _ => None,
         }
     }
+
+    /// What a node answered to `Control::Ends`: (its writer logs' ends, its writers' fences).
+    pub fn ends(self) -> Option<EndsAnswer> {
+        match self {
+            ControlResp::Ends { ends, newest } => Some((ends, newest)),
+            _ => None,
+        }
+    }
 }
+
+/// `ControlResp::Ends`'s fields: per writer log (writer, epoch, trimmed, end); per writer the
+/// epoch it fences below.
+pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
 /// An answer to `Control::Inventory`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1407,6 +1509,39 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// Why: a connection's writer encodes the frames it sends into one buffer. A frame that
+    /// reserved a multiple of its body held that many times each batch it sent in memory.
+    #[test]
+    fn a_frame_reserves_the_bytes_it_writes() {
+        for len in [0, 100, 1 << 20] {
+            let mut out = BytesMut::new();
+            Frame::new(Kind::Push, 1, Bytes::from(vec![7; len])).encode_into(&mut out);
+            assert_eq!(out.len(), 13 + len);
+            assert!(
+                out.capacity() < 2 * (13 + len),
+                "{} for {len}",
+                out.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn a_fold_goes_by_a_node_s_ends_and_by_no_other_answer() {
+        // Why: a reader drops cursor entries by what every node says it holds. An answer of
+        // another kind read as ends with nothing in them would fence no writer, and one read
+        // as some other node's would fold what this one still serves.
+        let said = ControlResp::Ends {
+            ends: vec![("w".into(), 2, 1, 5)],
+            newest: vec![("w".into(), 2)],
+        };
+        let wire: ControlResp =
+            serde_json::from_slice(&serde_json::to_vec(&said).unwrap()).unwrap();
+        let want: EndsAnswer = (vec![("w".into(), 2, 1, 5)], vec![("w".into(), 2)]);
+        assert_eq!(wire.ends(), Some(want));
+        assert_eq!(ControlResp::Committed.ends(), None);
+        assert_eq!(ControlResp::Cursor { cursor: None }.ends(), None);
+    }
+
     #[test]
     fn an_ack_confirms_a_copy_only_as_its_node_s_own_word_for_that_batch() {
         // Why: a copy counts toward an ack, and a node gives a stream up, on a peer's answer.
@@ -1633,6 +1768,66 @@ mod props {
             let _ = decode_replicate(Bytes::from(junk.clone()));
             if let Ok(l) = decode_log_key(&junk) {
                 prop_assert_eq!(encode_log_key(&l), junk);
+            }
+        }
+
+        #[test]
+        fn visit_events_matches_try_events_in_every_format(
+            log in log(),
+            seq in 0u64..1 << 40,
+            evs in events(),
+            fmt in 0u8..3,
+            drops in prop::collection::vec(any::<bool>(), 0..8),
+        ) {
+            let mut b = Batch::parse(encode(&log, seq, &evs, fmt)).unwrap();
+            if fmt != 0 && !evs.is_empty() {
+                let flags: Vec<bool> = (0..evs.len())
+                    .map(|i| drops.get(i).copied().unwrap_or(false))
+                    .collect();
+                b = Batch::parse(b.without(&flags).unwrap()).unwrap();
+            }
+            let want: Vec<(u64, u64, Vec<u8>)> = b
+                .try_events()
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.seq, e.event_time_us, e.payload.to_vec()))
+                .collect();
+            let mut got = Vec::new();
+            b.visit_events(|s, t, p| got.push((s, t, p.to_vec()))).unwrap();
+            prop_assert_eq!(got, want);
+        }
+
+        #[test]
+        fn visit_events_refuses_damaged_compressed_blocks(
+            log in log(),
+            evs in prop::collection::vec((any::<u64>(), prop::collection::vec(any::<u8>(), 0..8), prop::collection::vec(any::<u8>(), 4..32)), 1..5),
+            corrupt_byte in any::<u8>(),
+        ) {
+            let refs: Vec<(u64, &[u8], &[u8])> = evs
+                .iter()
+                .map(|(t, k, p)| (*t, k.as_slice(), p.as_slice()))
+                .collect();
+            let encoded = Batch::encode_compressed(&log, 0, &refs).unwrap();
+            let parsed = Batch::parse(encoded.clone()).unwrap();
+            let (off, raw_len) = parsed.z.unwrap();
+            // 1. Corrupt compressed block bytes so lz4 decompress fails or produces wrong length
+            let mut bad = encoded[..encoded.len() - 4].to_vec();
+            bad[off] ^= corrupt_byte.max(1);
+            if let Ok(b) = Batch::parse(with_crc(bad)) {
+                let mut got = Vec::new();
+                let vr = b.visit_events(|s, t, p| got.push((s, t, p.to_vec())));
+                let tr = b.try_events();
+                prop_assert_eq!(vr.is_ok(), tr.is_ok());
+            }
+            // 2. Replace compressed block with valid lz4 of a shorter buffer (wrong raw_len)
+            if raw_len > 0 {
+                let short = lz4_flex::block::compress(&vec![0u8; (raw_len - 1) as usize]);
+                let mut bad = encoded[..off].to_vec();
+                bad[off - 4..off].copy_from_slice(&(short.len() as u32).to_le_bytes());
+                bad.extend_from_slice(&short);
+                let b = Batch::parse(with_crc(bad)).unwrap();
+                let is_err = b.visit_events(|_, _, _| {}).is_err();
+                prop_assert!(is_err);
             }
         }
     }

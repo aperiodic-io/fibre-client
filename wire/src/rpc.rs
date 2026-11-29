@@ -53,16 +53,20 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
             let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
             ensure!(frame_len_ok(len, max), "bad frame length {len}");
             if buf.len() >= 4 + len {
+                let slab_cap = buf.capacity();
                 buf.advance(4);
                 let mut f = buf.split_to(len);
                 let kind = Kind::from_u8(f[0])?;
                 let req_id = u64::from_le_bytes(f[1..9].try_into().unwrap());
                 f.advance(9);
-                return Ok(Some(Frame {
-                    kind,
-                    req_id,
-                    body: f.freeze(),
-                }));
+                // Detach small frames from a much larger receive slab so retaining `body`
+                // (e.g. in the storage tail cache) cannot pin a multi-KiB/MiB buffer.
+                let body = if f.len().saturating_mul(4) < slab_cap {
+                    bytes::Bytes::copy_from_slice(&f)
+                } else {
+                    f.freeze()
+                };
+                return Ok(Some(Frame { kind, req_id, body }));
             }
             buf.reserve(4 + len - buf.len());
         } else {
@@ -100,16 +104,20 @@ impl Meter {
         bytes.min(self.limit as usize) as u32
     }
 
-    /// Room for `bytes`, once there is: held until the permit is dropped (or `release`d, for
-    /// one `forget`ed on its way to the socket). None: the meter is closed (its connection's
-    /// socket is gone), and whoever waited for room there is let go.
+    /// Room for `bytes`, once there is: held until the permit is dropped (or returned in batches
+    /// by `write_frames` after each flush, for one `forget`ed on its way to the socket). None: the
+    /// meter is closed (its connection's socket is gone), and whoever waited for room there is let
+    /// go.
     pub async fn admit(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let room = self.room.clone().acquire_many_owned(self.cost(bytes));
         room.await.ok()
     }
 
-    fn release(&self, bytes: usize) {
-        self.room.add_permits(self.cost(bytes) as usize);
+    fn release_batch(meter: &Option<Meter>, lens: impl IntoIterator<Item = usize>) {
+        if let Some(m) = meter {
+            let release: usize = lens.into_iter().map(|n| m.cost(n) as usize).sum();
+            m.room.add_permits(release);
+        }
     }
 
     /// The bytes admitted and not yet released.
@@ -191,11 +199,91 @@ pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
     r
 }
 
+fn encode_header(f: &Frame) -> [u8; 13] {
+    let mut h = [0u8; 13];
+    let len = (1 + 8 + f.body.len()) as u32;
+    h[0..4].copy_from_slice(&len.to_le_bytes());
+    h[4] = f.kind as u8;
+    h[5..13].copy_from_slice(&f.req_id.to_le_bytes());
+    h
+}
+
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    bufs: &[&[u8]],
+) -> std::io::Result<()> {
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    let mut slices: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(bufs.len());
+    while idx < bufs.len() {
+        slices.clear();
+        slices.push(std::io::IoSlice::new(&bufs[idx][off..]));
+        for b in &bufs[idx + 1..] {
+            slices.push(std::io::IoSlice::new(b));
+        }
+        let mut n = w.write_vectored(&slices).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole vectored buffer",
+            ));
+        }
+        while n > 0 {
+            let rem = bufs[idx].len() - off;
+            if n >= rem {
+                n -= rem;
+                idx += 1;
+                off = 0;
+            } else {
+                off += n;
+                n = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+const MAX_WRITE_FRAMES: usize = 32;
+const MAX_WRITE_BYTES: usize = 4 << 20;
+
 async fn write_frames<W: AsyncWrite + Unpin>(
     mut w: W,
     mut rx: mpsc::Receiver<Frame>,
     meter: &Option<Meter>,
 ) -> Result<()> {
+    if w.is_write_vectored() {
+        let mut batch: Vec<Frame> = Vec::with_capacity(MAX_WRITE_FRAMES);
+        let mut hdrs: Vec<[u8; 13]> = Vec::with_capacity(MAX_WRITE_FRAMES);
+        while let Some(f) = rx.recv().await {
+            let mut bytes = 13 + f.body.len();
+            batch.push(f);
+            while batch.len() < MAX_WRITE_FRAMES && bytes < MAX_WRITE_BYTES {
+                match rx.try_recv() {
+                    Ok(f) => {
+                        bytes += 13 + f.body.len();
+                        batch.push(f);
+                    }
+                    Err(_) => break,
+                }
+            }
+            hdrs.clear();
+            for f in &batch {
+                hdrs.push(encode_header(f));
+            }
+            let mut bufs: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
+            for (f, h) in batch.iter().zip(&hdrs) {
+                bufs.push(&h[..]);
+                if !f.body.is_empty() {
+                    bufs.push(&f.body);
+                }
+            }
+            write_all_vectored(&mut w, &bufs).await?;
+            w.flush().await?;
+            Meter::release_batch(meter, batch.drain(..).map(|f| f.body.len()));
+        }
+        let _ = w.shutdown().await;
+        return Ok(());
+    }
     let mut out = BytesMut::with_capacity(256 * 1024);
     let mut sizes = vec![];
     while let Some(f) = rx.recv().await {
@@ -213,11 +301,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         w.write_all(&out).await?;
         w.flush().await?;
         out.clear();
-        for n in sizes.drain(..) {
-            if let Some(m) = meter {
-                m.release(n);
-            }
-        }
+        Meter::release_batch(meter, sizes.drain(..));
     }
     let _ = w.shutdown().await;
     Ok(())
@@ -409,6 +493,158 @@ mod props {
             b.drain(..n);
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// Why: a read is a system call. A reader that asked for less than 64 KiB when it knew
+    /// no length yet made one per frame header, a hundred where one does.
+    #[tokio::test]
+    async fn small_frames_are_read_in_one_read_of_64_kib() {
+        let mut b = BytesMut::new();
+        for id in 0..100 {
+            Frame::new(Kind::Push, id, bytes::Bytes::from_static(&[7; 20])).encode_into(&mut b);
+        }
+        let mut r = Chunks(b.to_vec(), vec![], 0);
+        let mut buf = BytesMut::new();
+        let mut n = 0;
+        while read_frame(&mut r, &mut buf).await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!((n, r.2), (100, 2), "one read of the frames, one of the end");
+    }
+
+    #[tokio::test]
+    async fn small_frames_detach_from_large_receive_slab_while_large_frames_stay_zero_copy() {
+        let cap = 64 * 1024;
+        // Body just below cap/4 detaches from the 64 KiB slab.
+        let mut small_buf = BytesMut::with_capacity(cap);
+        let slab_start = small_buf.as_ptr() as usize;
+        let slab_end = slab_start + small_buf.capacity();
+        let small_len = small_buf.capacity() / 4 - 1;
+        Frame::new(Kind::Append, 1, bytes::Bytes::from(vec![1u8; small_len]))
+            .encode_into(&mut small_buf);
+        let mut empty = Chunks(vec![], vec![], 0);
+        let f = read_frame(&mut empty, &mut small_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        let p = f.body.as_ptr() as usize;
+        assert!(
+            p < slab_start || p >= slab_end,
+            "small frame pinned the 64 KiB receive slab"
+        );
+
+        // Body at cap/4 stays zero-copy inside the slab.
+        let mut big_buf = BytesMut::with_capacity(cap);
+        let slab_start = big_buf.as_ptr() as usize;
+        let slab_end = slab_start + big_buf.capacity();
+        let big_len = big_buf.capacity() / 4;
+        Frame::new(Kind::Append, 2, bytes::Bytes::from(vec![2u8; big_len]))
+            .encode_into(&mut big_buf);
+        let mut empty = Chunks(vec![], vec![], 0);
+        let f = read_frame(&mut empty, &mut big_buf).await.unwrap().unwrap();
+        let p = f.body.as_ptr() as usize;
+        assert!(
+            p >= slab_start && p < slab_end,
+            "large frame should stay zero-copy in its receive slab"
+        );
+    }
+
+    /// Records the size of each write.
+    struct Writes(Vec<usize>);
+
+    impl tokio::io::AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.push(b.len());
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Why: a write and a flush per frame is two system calls a frame. The frames queued
+    /// while one is written go out together, up to 4 MiB a write, not more: what is queued
+    /// is held twice while it is copied into the write.
+    #[tokio::test]
+    async fn queued_frames_go_out_together_in_writes_of_up_to_4_mib() {
+        let (tx, rx) = mpsc::channel(8);
+        let body = bytes::Bytes::from(vec![0; (1 << 20) - 13]); // 1 MiB a frame
+        for id in 0..5 {
+            tx.send(Frame::new(Kind::Push, id, body.clone()))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        let mut w = Writes(vec![]);
+        write_frames(&mut w, rx, &None).await.unwrap();
+        assert_eq!(w.0, [4 << 20, 1 << 20]);
+    }
+
+    struct VectoredWrites(Vec<(usize, usize)>);
+
+    impl tokio::io::AsyncWrite for VectoredWrites {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.push((b.len(), 1));
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let total: usize = bufs.iter().map(|b| b.len()).sum();
+            self.0.push((total, bufs.len()));
+            Poll::Ready(Ok(total))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_frames_go_out_together_in_vectored_writes_of_up_to_4_mib_and_32_frames() {
+        // 5 x 1 MiB frames -> 2 vectored writes of 4 MiB (8 slices) and 1 MiB (2 slices)
+        let (tx, rx) = mpsc::channel(8);
+        let body = bytes::Bytes::from(vec![0; (1 << 20) - 13]);
+        for id in 0..5 {
+            tx.send(Frame::new(Kind::Push, id, body.clone()))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        let mut w = VectoredWrites(vec![]);
+        write_frames(&mut w, rx, &None).await.unwrap();
+        assert_eq!(w.0, [(4 << 20, 8), (1 << 20, 2)]);
+
+        // 33 small non-empty frames -> 2 vectored writes of 32 frames (64 slices) and 1 frame (2 slices)
+        let (tx, rx) = mpsc::channel(40);
+        let small = bytes::Bytes::from_static(&[7u8; 20]);
+        for id in 0..33 {
+            tx.send(Frame::new(Kind::Push, id, small.clone()))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        let mut w = VectoredWrites(vec![]);
+        write_frames(&mut w, rx, &None).await.unwrap();
+        assert_eq!(w.0, [(32 * 33, 64), (33, 2)]);
     }
 
     /// Why: a live feed ends with its connection, and a node that carries another node's feed
@@ -658,6 +894,129 @@ mod props {
                 assert!(writer.await.unwrap().is_err());
                 tokio::time::timeout(Duration::from_secs(5), sender).await.expect("let go").unwrap();
             });
+        }
+
+        /// Why: vectored writes must put the exact same bytes on the wire as `Frame::encode_into`,
+        /// even when the socket accepts partial slices or returns `WriteZero`.
+        #[test]
+        fn vectored_write_frames_matches_encode_under_partial_writes(
+            frames in prop::collection::vec((0u8..4, any::<u64>(), prop::collection::vec(any::<u8>(), 0..96)), 1..40),
+            caps in prop::collection::vec(1usize..24, 1..16),
+        ) {
+            struct ChunkedWriter {
+                out: Vec<u8>,
+                caps: Vec<usize>,
+                step: usize,
+                zero: bool,
+                vectored_calls: usize,
+            }
+            impl tokio::io::AsyncWrite for ChunkedWriter {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    if self.zero {
+                        return std::task::Poll::Ready(Ok(0));
+                    }
+                    let cap = self.caps[self.step % self.caps.len()];
+                    self.step += 1;
+                    let n = buf.len().min(cap);
+                    self.out.extend_from_slice(&buf[..n]);
+                    std::task::Poll::Ready(Ok(n))
+                }
+                fn poll_write_vectored(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    bufs: &[std::io::IoSlice<'_>],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    if bufs.len() > 1 {
+                        self.vectored_calls += 1;
+                    }
+                    if self.zero {
+                        return std::task::Poll::Ready(Ok(0));
+                    }
+                    let mut left = self.caps[self.step % self.caps.len()];
+                    self.step += 1;
+                    let mut written = 0usize;
+                    for b in bufs {
+                        if left == 0 {
+                            break;
+                        }
+                        let n = b.len().min(left);
+                        self.out.extend_from_slice(&b[..n]);
+                        written += n;
+                        left -= n;
+                    }
+                    std::task::Poll::Ready(Ok(written))
+                }
+                fn is_write_vectored(&self) -> bool {
+                    true
+                }
+                fn poll_flush(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+
+            let kinds = [Kind::Append, Kind::Ack, Kind::Push, Kind::Control];
+            let mut want = BytesMut::new();
+            let built: Vec<Frame> = frames
+                .into_iter()
+                .map(|(k, id, body)| {
+                    let f = Frame::new(kinds[k as usize], id, bytes::Bytes::from(body));
+                    f.encode_into(&mut want);
+                    f
+                })
+                .collect();
+            let has_multi_slice = built.len() > 1 || built.iter().any(|f| !f.body.is_empty());
+
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (got, vectored_calls, zero_err) = rt.block_on(async {
+                let meter = Meter::new(1 << 20);
+                let (tx, rx) = mpsc::channel(built.len() + 1);
+                let out = Out::metered(tx, meter.clone());
+                for f in built.clone() {
+                    let mut none = None;
+                    assert!(out.send(f, &mut none).await);
+                }
+                drop(out);
+                let mut w = ChunkedWriter {
+                    out: Vec::new(),
+                    caps: caps.clone(),
+                    step: 0,
+                    zero: false,
+                    vectored_calls: 0,
+                };
+                write_loop_metered(&mut w, rx, Some(meter.clone())).await.unwrap();
+                assert_eq!(meter.held(), 0);
+
+                let (tx2, rx2) = mpsc::channel(2);
+                tx2.send(built[0].clone()).await.unwrap();
+                drop(tx2);
+                let mut wz = ChunkedWriter {
+                    out: Vec::new(),
+                    caps,
+                    step: 0,
+                    zero: true,
+                    vectored_calls: 0,
+                };
+                let zero_err = write_loop(&mut wz, rx2).await.is_err();
+                (w.out, w.vectored_calls, zero_err)
+            });
+            prop_assert_eq!(got, want.as_ref());
+            prop_assert!(zero_err);
+            if has_multi_slice {
+                prop_assert!(vectored_calls > 0);
+            }
         }
     }
 }

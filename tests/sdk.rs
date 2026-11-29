@@ -91,6 +91,39 @@ async fn replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate() {
+    // a caller that keeps a writer log's identity itself (precog's HTTP door, under a
+    // client's key) sends the log's next events from another process
+    let c = cluster(&[0, 1, 2]).await;
+    let client = Client::connect(&c.nodes, "tok").unwrap();
+    let mut a = client.producer_at("s", "w", 7, 0);
+    a.send(1, b"id0", b"t0");
+    a.send(2, b"id1", b"t1");
+    a.sync().await.unwrap();
+    // the same events at the same place: a retry, stored once
+    let mut retry = client.producer_at("s", "w", 7, 0);
+    retry.send(1, b"id0", b"t0");
+    retry.send(2, b"id1", b"t1");
+    retry.sync().await.unwrap();
+    let mut next = client.producer_at("s", "w", 7, 2);
+    assert_eq!(next.position().1, 2);
+    next.send(3, b"id2", b"t2");
+    next.sync().await.unwrap();
+    let mut r = client.consumer("s", "g", Start::Beginning).await.unwrap();
+    let mut got = vec![];
+    loop {
+        let evs = r.poll(1 << 20).await.unwrap();
+        if evs.is_empty() {
+            break;
+        }
+        got.extend(evs);
+    }
+    assert_eq!(names(&got), ["t0", "t1", "t2"]);
+    let logs: Vec<(u64, u64)> = got.iter().map(|e| (e.epoch, e.seq)).collect();
+    assert_eq!(logs, [(7, 0), (7, 1), (7, 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poll_is_empty_only_when_caught_up_even_past_a_batch_dedup_emptied() {
     // replica b's copy of a's event is a batch with every event dropped by dedup; a reader in
     // small steps reaches it, and an empty poll there would read as "caught up" before b's next

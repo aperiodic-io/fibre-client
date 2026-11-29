@@ -1,0 +1,307 @@
+"""Client of a Precog service's HTTP door (docs/ARCHITECTURE.md, "The HTTP door"). Only the
+standard library; Python 3.10+. A writer that encodes (`Precog.writer`) loads the codec's
+shared library through ctypes (`precog_codec`).
+
+    precog = Precog("https://precog.example", key)
+    precog.append("acme/session-1", '{"role": "user", "content": "hello"}')
+    for page in precog.tail("acme/session-1"):
+        for event in page.events:
+            print(event.body)
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import http.client
+import json
+import socket
+import ssl
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Iterator
+from urllib.parse import quote, urlencode, urlsplit
+
+__all__ = ["Precog", "Writer", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited", "QuotaExceeded"]
+
+
+class PrecogError(Exception):
+    """The service refused a request, or answered with an error: its status and what it said."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class Unauthorized(PrecogError):
+    """401: the key is not one the service takes (unknown or revoked)."""
+
+
+class Forbidden(PrecogError):
+    """403: the stream is outside the key's prefix, or the key may not do this."""
+
+
+class RateLimited(PrecogError):
+    """429: over the tenant's append rate, still after the retries."""
+
+
+class QuotaExceeded(PrecogError):
+    """507: the tenant is at its quota of stored bytes: delete streams."""
+
+
+_TYPED = {401: Unauthorized, 403: Forbidden, 429: RateLimited, 507: QuotaExceeded}
+# (no answer at all, or one that is not the service's last word)
+_NO_ANSWER = (OSError, http.client.HTTPException)
+
+
+def _permanent(e: Exception) -> bool:
+    """What a tail cannot outlast by trying again: a certificate it does not trust, or no
+    such host (a resolver that is down for now, EAI_AGAIN, is the connection's)."""
+    return isinstance(e, ssl.SSLCertVerificationError) or (
+        isinstance(e, socket.gaierror) and e.errno != socket.EAI_AGAIN)
+
+
+@dataclass(frozen=True)
+class Event:
+    """An event as it was appended, and where it is stored."""
+
+    writer: str
+    epoch: int
+    seq: int
+    time_us: int  # when the service took it, microseconds since 1970
+    body: bytes
+
+
+@dataclass(frozen=True)
+class Page:
+    """Events, and the position after them: opaque, good for `read` and `tail`."""
+
+    events: list[Event]
+    cursor: str
+
+
+def _page(p: dict) -> Page:
+    def event(e: dict) -> Event:
+        body = e["text"].encode() if "text" in e else base64.b64decode(e["base64"])
+        return Event(e["writer"], e["epoch"], e["seq"], e["time_us"], body)
+
+    return Page([event(e) for e in p["events"]], p["cursor"])
+
+
+def _path(stream: str) -> str:
+    # (`/` stays: a name is a path under its prefix. A `.` or `..` segment is refused: a proxy,
+    # and the other clients' platforms, resolve it, and the request would reach another
+    # stream than the one named)
+    if any(part in (".", "..") for part in stream.split("/")):
+        raise ValueError(f'a stream name with a "." or ".." segment: {stream}')
+    return "/v1/streams/" + quote(stream, safe="/")
+
+
+def _query(**params) -> str:
+    return urlencode({k: v for k, v in params.items() if v is not None})
+
+
+class Precog:
+    """`url`: the service's. `key`: the tenant's. `retries`: how often a request that is safe
+    to send again is, each wait twice the last from `backoff` seconds. `timeout`: seconds a
+    request waits for its answer. `idle`: a tail that hears nothing this long is dead (the
+    door says "nothing new" every 15 s). A CA of your own: `SSL_CERT_FILE`."""
+
+    def __init__(self, url: str, key: str, *, retries: int = 5, backoff: float = 0.2,
+                 timeout: float = 60.0, idle: float = 45.0):
+        u = urlsplit(url)
+        self._tls, self._host, self._base = u.scheme == "https", u.netloc, u.path.rstrip("/")
+        # (a key read from a file ends in a newline; http.client's error for a header it
+        # will not send holds the header, so a bad key is refused here, unnamed)
+        key = key.strip()
+        if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
+            raise ValueError("the key holds whitespace or a control character")
+        self._headers = {"Authorization": f"Bearer {key}"}
+        self._retries, self._backoff, self._timeout, self._idle = retries, backoff, timeout, idle
+
+    # ponytail: a connection a request; one kept open between requests if a profile shows
+    # the handshakes
+    def _send(self, method: str, path: str, body: bytes | None, timeout: float, headers=None):
+        conn = (http.client.HTTPSConnection if self._tls else http.client.HTTPConnection)(
+            self._host, timeout=timeout)
+        try:
+            conn.request(method, self._base + path, body, {**self._headers, **(headers or {})})
+            return conn, conn.getresponse()
+        except BaseException:
+            conn.close()
+            raise
+
+    @staticmethod
+    def _refusal(res: http.client.HTTPResponse) -> PrecogError:
+        try:
+            said = json.loads(res.read())["error"]
+        except (ValueError, KeyError, TypeError):
+            said = f"HTTP {res.status}"
+        return _TYPED.get(res.status, PrecogError)(res.status, said)
+
+    def _ask(self, method: str, path: str, body: bytes | None, again, headers=None) -> dict:
+        """One request, sent again while `again(status)` says its answer allows it (status 0:
+        no answer at all). The answer's JSON, or the error its status is."""
+        for tries in range(self._retries + 1):
+            last = tries == self._retries
+            try:
+                conn, res = self._send(method, path, body, self._timeout, headers)
+                with contextlib.closing(conn):
+                    if res.status == 200:
+                        # (an answer of 200 that does not parse was cut on its way: no
+                        # answer at all)
+                        try:
+                            return json.loads(res.read())
+                        except ValueError:
+                            if last or not again(0):
+                                raise
+                    elif last or not again(res.status):
+                        raise self._refusal(res)
+            except _NO_ANSWER:
+                if last or not again(0):
+                    raise
+            time.sleep(self._backoff * 2**tries)
+        raise AssertionError("unreachable")
+
+    def _idempotent(self, method: str, path: str) -> dict:
+        return self._ask(method, path, None, lambda status: status in (0, 429, 502, 503))
+
+    def append(self, stream: str, body: bytes | str) -> dict:
+        """Appends one event (a `str` is sent as UTF-8): where it is stored
+        (`writer`, `epoch`, `seq`).
+
+        Stored at least once, not exactly once: the door gives an append no identity, so the
+        only one sent again is one the door refused before reading it (429, over the rate).
+        An append that fails any other way (503, a connection lost) may be stored: the caller
+        decides whether a second copy is worse than none."""
+        body = body.encode() if isinstance(body, str) else body
+        return self._ask("POST", _path(stream) + "/events", body, lambda status: status == 429)
+
+    def writer(self, stream: str, writer: str | None = None, epoch: int | None = None) -> Writer:
+        """A writer of `stream` that encodes its events itself and sends what each adds to
+        what its writer log holds: see `Writer`. `writer` and `epoch` name the log (a random
+        name and now, in nanoseconds; an epoch of 0 is one like any other)."""
+        epoch = time.time_ns() if epoch is None else epoch
+        return Writer(self, stream, writer or f"sdk-{uuid.uuid4().hex[:16]}", epoch)
+
+    def read(self, stream: str, cursor: str = "", max_bytes: int | None = None) -> Page:
+        """The events after `cursor` ("" is the stream's start), whole, and the position
+        after them. No events: the stream ends here, for now."""
+        q = _query(cursor=cursor, max_bytes=max_bytes)
+        return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}"))
+
+    def tail(self, stream: str, cursor: str = "") -> Iterator[Page]:
+        """Follows the stream from `cursor`: each page of events as it is stored, for as long
+        as it is iterated. A connection that drops is opened again from the position after
+        the last page given, so no event is lost and none comes twice. Raises what the
+        service will not change its mind about (401, 403, 400, 404), and what trying again
+        cannot change: no such host, a certificate it does not trust, an answer that does not
+        parse (`ValueError`)."""
+        tries = 0
+        while True:
+            conn = None
+            try:
+                conn, res = self._send("GET", f"{_path(stream)}/tail?{_query(cursor=cursor)}", None, self._idle)
+                if 400 <= res.status < 500 and res.status != 429:
+                    raise self._refusal(res)
+                message: dict[str, str] = {}
+                for raw in res if res.status == 200 else ():
+                    line = raw.decode()
+                    if line != "\n":
+                        name, colon, value = line.partition(": ")
+                        # (a line the connection cut is of a message that never ends)
+                        if colon:
+                            message[name] = value.rstrip("\n")
+                        continue
+                    # the door ends a tail it cannot go on with by saying why: connect
+                    # again, and the answer to that says whether it is for good
+                    if message.get("event") == "error":
+                        break
+                    if "data" in message:
+                        page = _page(json.loads(message["data"]))
+                        cursor, tries = page.cursor, 0
+                        yield page
+                    message = {}
+            except _NO_ANSWER as e:
+                if _permanent(e):
+                    raise
+                # anything else is the connection's: again, from the last position
+            finally:
+                if conn:
+                    conn.close()
+            time.sleep(self._backoff * 2 ** min(tries, 6))
+            tries += 1
+
+    def delete(self, stream: str) -> dict:
+        """Deletes the stream: everything appended to it before the delete is applied. Like
+        an append, sent again only after 429: a delete that was applied and is sent again also
+        deletes what another writer appended in between."""
+        return self._ask("DELETE", _path(stream), None, lambda status: status == 429)
+
+    def list(self, prefix: str | None = None, after: str | None = None, limit: int | None = None) -> dict:
+        """The names of the streams under `prefix` (the key's own, if it has one) that hold
+        something, after the name `after`: `{"streams": [...], "more": bool}`."""
+        return self._idempotent("GET", "/v1/streams?" + _query(prefix=prefix, after=after, limit=limit))
+
+    def usage(self, from_ms: int | None = None, to_ms: int | None = None) -> dict:
+        """What the tenant used in `[from_ms, to_ms)`, and the last sample of what it stores."""
+        return self._idempotent("GET", "/v1/usage?" + _query(from_ms=from_ms, to_ms=to_ms))
+
+
+class Writer:
+    """A writer log's writer (`Precog.writer`): an agent's request that repeats the
+    conversation crosses the network as what is new in it. Each event goes under a key that
+    names its batch, so it is stored once however often it is sent: the same request again
+    after no answer, 429, 502 or 503, up to `retries`. An append that still failed is sent
+    again before the next one, so the log has no hole. One append at a time; two writers of
+    one name and epoch are the same log, and must send the same events at the same times."""
+
+    def __init__(self, precog: Precog, stream: str, writer: str, epoch: int):
+        from precog_codec import Encoder
+
+        self._precog, self._path = precog, _path(stream) + "/events"
+        self.writer, self.epoch, self.seq = writer, epoch, 0
+        self._encoder, self._pending, self._lock = Encoder(), None, threading.Lock()
+
+    def _encode(self, body: bytes, time_us: int):
+        # (an event in a new log goes again from a reset: the old log's arena is not the new one's)
+        return body, time_us, self.seq, self._encoder.encode(self.seq, body)
+
+    def _send(self) -> dict:
+        for conflict in (False, True):
+            body, time_us, seq, encoded = self._pending
+            headers = {"Content-Type": "application/x-precog-extents",
+                       "Idempotency-Key": f"{self.writer}:{self.epoch}:{seq}", "Precog-Time-Us": str(time_us)}
+            try:
+                stored = self._precog._ask("POST", self._path, encoded, lambda s: s in (0, 429, 502, 503), headers)
+            except PrecogError as e:
+                # 400, 413: the event's for good. It is dropped, and its bytes with it: the
+                # next event goes as a reset, at its sequence
+                if e.status in (400, 413):
+                    self._pending = None
+                    self._encoder.park()
+                    raise
+                # 409: the key names other bytes (another writer of this log): nothing of this
+                # one is stored, and it goes in a new log
+                if e.status != 409 or conflict:
+                    raise
+                self.epoch, self.seq = self.epoch + 1, 0
+                self._encoder.park()
+                self._pending = self._encode(body, time_us)
+                continue
+            self.seq, self._pending = stored["next_seq"], None
+            return stored
+        raise AssertionError("unreachable")
+
+    def append(self, body: bytes | str, time_us: int | None = None) -> dict:
+        """Appends one event (a `str` is sent as UTF-8), of the time `time_us` (now, in
+        microseconds since 1970): where it is stored, and `next_seq`. Appends from several
+        threads go one after the other."""
+        body = body.encode() if isinstance(body, str) else bytes(body)
+        with self._lock:
+            if self._pending:
+                self._send()
+            self._pending = self._encode(body, time.time_ns() // 1000 if time_us is None else time_us)
+            return self._send()

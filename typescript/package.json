@@ -1,0 +1,12 @@
+{
+  "name": "precog",
+  "version": "0.1.0",
+  "description": "Client of a Precog service's HTTP door: append, read, tail, delete, list, usage",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "codec.js", "codec.wasm"],
+  "engines": { "node": ">=20.3" },
+  "scripts": { "prepack": "../codec/build.sh", "test": "node --test test/client.test.js test/model.test.js test/codec.test.js" }
+}

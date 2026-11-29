@@ -1029,4 +1029,61 @@ mod model {
             "{e}"
         );
     }
+
+    /// Every start of a producer is a new writer log. Starts at one event each, `n` of them,
+    /// with `read` polling the stream every 64; the ids sent, in order.
+    async fn starts(client: &Client, n: usize, read: &mut precog_client::Consumer) -> Vec<String> {
+        let (mut sent, mut got) = (vec![], vec![]);
+        for i in 0..n {
+            let mut p = client.producer("churn", "crash-looping");
+            let id = format!("{i}");
+            p.send(i as u64, b"", id.as_bytes());
+            p.sync().await.unwrap();
+            sent.push(id);
+            if i % 64 == 63 {
+                got.extend(ids(&drain(read).await));
+            }
+        }
+        got.extend(ids(&drain(read).await));
+        got.sort();
+        sent.sort();
+        assert_eq!(got, sent, "each start's event once");
+        sent
+    }
+
+    /// Why: a reader's cursor named every writer log it read, and every producer start is a
+    /// new one: past `MAX_CURSOR_LOGS` starts every node refused it, and the group took the
+    /// commit of it, so a reader resumed from there was refused too, for good (precog#131).
+    /// The epochs of a writer that a reader has read to their end fold into one entry of
+    /// its cursor (spec/cursor/CursorBound.tla): it reads on past any number of starts, and
+    /// so do a reader resumed from its commit and one from a cursor kept from before, longer
+    /// than a node takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_reads_on_past_more_writer_starts_than_a_cursor_names() {
+        use precog_client::proto::MAX_CURSOR_LOGS;
+        let dir = tempfile::tempdir().unwrap();
+        let c = Cluster::new(dir.path(), None).await;
+        let client = Client::connect(&c.addrs, "tok").unwrap();
+        let mut reader = (client.consumer("churn", "g", Start::Beginning).await).unwrap();
+        starts(&client, MAX_CURSOR_LOGS + 100, &mut reader).await;
+        // (folded once it names a quarter of what a node takes)
+        let logs = reader.cursor().len();
+        assert!(logs <= MAX_CURSOR_LOGS / 2, "{logs} logs");
+        commit(&reader).await;
+        let mut p = client.producer("churn", "crash-looping");
+        p.send(0, b"", b"after");
+        p.sync().await.unwrap();
+        assert_eq!(ids(&drain(&mut reader).await), ["after"]);
+        let or = Box::new(Start::End);
+        let mut resumed = client.consumer("churn", "g", Start::Committed { or }).await;
+        assert_eq!(ids(&drain(resumed.as_mut().unwrap()).await), ["after"]);
+        // a cursor that names every log at its end, as one kept before the fold did
+        let kept = client.end("churn").await.unwrap();
+        assert!(kept.len() > MAX_CURSOR_LOGS);
+        let mut old = client.consumer_at("churn", kept);
+        p.send(1, b"", b"later");
+        p.sync().await.unwrap();
+        assert_eq!(ids(&drain(&mut old).await), ["later"]);
+        assert!(old.cursor().len() < 8, "{} logs", old.cursor().len());
+    }
 }

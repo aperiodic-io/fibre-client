@@ -210,7 +210,7 @@ mod tests {
     fn addresses_are_ip_or_dns_names_with_a_port() {
         for ok in [
             "tcp://127.0.0.1:7001",
-            "tcp://precog-1.precog.live-ingestion.svc.cluster.local:7000",
+            "tcp://precog-1.precog.streams.svc.cluster.local:7000",
             "tcp://[::1]:7000",
         ] {
             let a: Addr = ok.parse().unwrap();

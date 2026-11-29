@@ -268,7 +268,7 @@ impl MeshClient {
                     None
                 }
             };
-            match sent.map(|f| f.and_then(|f| parse_frame_ack(&f))) {
+            match sent.map(|f| f.and_then(|f| crate::proto::parse_frame_ack(&f))) {
                 None => {}
                 Some(Ok(ack)) if ack.is_success() => {
                     return Ok(Receipt {
@@ -560,20 +560,106 @@ impl Writer {
     }
 }
 
-/// A node's answer to an append: an ack frame, decoded.
-fn parse_frame_ack(f: &Frame) -> Result<Ack> {
-    if f.kind != Kind::Ack {
-        bail!("expected ack, got {:?}", f.kind);
-    }
-    Ack::decode(f.body.clone())
-}
-
 #[cfg(test)]
 mod props {
     use super::*;
     use proptest::prelude::*;
 
+    /// A subscription fed by hand (`accept`), on a connection nothing comes over.
+    fn subscription(from_start: bool) -> Subscription {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let conn = RpcClient::start(Box::new(tokio::io::empty()), Box::new(tokio::io::sink()));
+        Subscription {
+            rx: tokio::sync::mpsc::channel(1).1,
+            from_start,
+            next: Default::default(),
+            held: Default::default(),
+            ready: Default::default(),
+            _conn: Arc::new(conn),
+        }
+    }
+
+    /// A batch of writer `w`'s log, of the sequences `first..first + n`.
+    fn batch(w: u8, first: u64, n: u64) -> Batch {
+        let log = LogId {
+            stream: "s".into(),
+            writer: format!("w{w}"),
+            epoch: 1,
+        };
+        let evs: Vec<(u64, &[u8])> = (0..n).map(|_| (1, &b"x"[..])).collect();
+        Batch::parse(Batch::encode(&log, first, &evs).unwrap()).unwrap()
+    }
+
+    fn delivered(s: &mut Subscription) -> Vec<(String, u64, u64)> {
+        (s.ready.drain(..))
+            .map(|b| (b.id.log.writer.clone(), b.id.first_seq, b.end_seq()))
+            .collect()
+    }
+
+    /// Why: a held batch that one taken since covers was delivered with it. It is dropped,
+    /// and what comes after it still comes.
+    #[test]
+    fn a_held_batch_a_later_one_covers_is_dropped_and_the_next_still_comes() {
+        let mut s = subscription(true);
+        s.accept(batch(0, 2, 1));
+        s.accept(batch(0, 3, 1));
+        assert!(s.ready.is_empty(), "held: 0 and 1 are on their way");
+        s.accept(batch(0, 0, 3));
+        let w = || "w0".to_string();
+        assert_eq!(delivered(&mut s), [(w(), 0, 3), (w(), 3, 4)]);
+        assert!(s.held.values().all(|h| h.is_empty()));
+    }
+
     proptest! {
+        /// Why: a node may send a log's batches out of order (after a repair), and some twice.
+        /// The subscription gives each log's batches in order, each once, none held back once
+        /// the batch before it came: a replay from the log's start, a live feed from the first
+        /// it sees of the log.
+        #[test]
+        fn a_feed_gives_each_log_in_order_once_however_its_batches_come(
+            logs in prop::collection::vec(prop::collection::vec((1u64..4, 1usize..3), 1..8), 1..4),
+            keys in prop::collection::vec(any::<u32>(), 42),
+            from_start: bool,
+        ) {
+            // each log cut into batches, each sent once or twice, in any order
+            let mut sent = vec![];
+            for (w, cuts) in logs.iter().enumerate() {
+                let mut at = 0;
+                for &(n, times) in cuts {
+                    sent.extend(std::iter::repeat_n((w as u8, at, n), times));
+                    at += n;
+                }
+            }
+            let mut keyed: Vec<_> = keys.iter().zip(sent).collect();
+            keyed.sort_by_key(|x| *x.0);
+            let sent: Vec<(u8, u64, u64)> = keyed.into_iter().map(|x| x.1).collect();
+            let mut s = subscription(from_start);
+            for &(w, first, n) in &sent {
+                s.accept(batch(w, first, n));
+            }
+            let got = delivered(&mut s);
+            for (w, cuts) in logs.iter().enumerate() {
+                // a live feed starts at the first batch of the log it saw
+                let start = match from_start {
+                    true => 0,
+                    false => sent.iter().find(|x| x.0 == w as u8).unwrap().1,
+                };
+                let mut want = vec![];
+                let mut at = 0;
+                for &(n, _) in cuts {
+                    if at >= start {
+                        want.push((format!("w{w}"), at, at + n));
+                    }
+                    at += n;
+                }
+                let log: Vec<_> = got.iter().filter(|x| x.0 == format!("w{w}")).cloned().collect();
+                prop_assert_eq!(log, want);
+            }
+        }
+
         /// Why: a request that names a node asks that node first (its caller chose it: the
         /// stream's own node, or the one that answered last), and must reach every other node
         /// before it gives up, each once: a node asked twice is a node not asked.

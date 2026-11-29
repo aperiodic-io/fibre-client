@@ -12,30 +12,35 @@
 //!   one-byte tag; the broker stores them as any others.
 //! - Re-sent context stored once: a producer and a consumer that are both `set_extents` store an
 //!   event as what it adds to what its writer log already holds ([`extents`]).
+//! - Agents ([`agent`]): mailboxes, request/reply, sessions and checkpoints, as conventions
+//!   over the above.
 
-pub mod chunks;
-pub mod control;
-pub mod cursor;
-pub mod extents;
-pub mod mesh;
-pub mod placement;
-pub mod proto;
-pub mod rpc;
+pub mod agent;
 #[cfg(feature = "testkit")]
 pub mod testkit;
-pub mod transport;
+
+pub use precog_wire::chunks;
+pub use precog_wire::client as mesh;
+pub use precog_wire::control;
+pub use precog_wire::cursor;
+pub use precog_wire::extents;
+pub use precog_wire::placement;
+pub use precog_wire::proto;
+pub use precog_wire::rpc;
+pub use precog_wire::transport;
 
 pub use proto::LogId;
 pub use transport::Addr;
 
-use crate::chunks::{Assembly, WHOLE, chunks};
+use crate::chunks::{ABORT, Assembly, WHOLE, chunks, tagged};
 pub use crate::chunks::{CHUNK_BYTES, MAX_EVENT_BYTES};
 
-use crate::cursor::{cursor_from_wire, cursor_to_wire};
+use crate::cursor::{FOLDED, cursor_from_wire, cursor_to_wire, position};
 use crate::mesh::MeshClient;
 use crate::proto::{Batch, Control, ControlResp, Kind};
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use crate::cursor::{Cursor, now_ms};
@@ -178,10 +183,20 @@ impl Client {
     }
 
     /// A writer log of `stream` named `writer`, with a new epoch (time-based) per producer.
+    /// A writer name is one producer at a time: once a node stores a batch of the newer, it
+    /// takes none of an older producer's (spec/cursor/CursorBound.tla, Fence).
     pub fn producer(&self, stream: &str, writer: &str) -> Producer {
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
+        self.producer_at(stream, writer, epoch, 0)
+    }
+
+    /// A producer of the writer log `(writer, epoch)` of `stream` whose next event takes
+    /// sequence `next_seq`: for a caller that keeps the log's identity itself (the HTTP door
+    /// sends a client's event under the client's key). Its batches are those of any producer
+    /// sent the same events: a retry of them is a duplicate.
+    pub fn producer_at(&self, stream: &str, writer: &str, epoch: u64, next_seq: u64) -> Producer {
         Producer {
             client: self.clone(),
             log: LogId {
@@ -189,7 +204,7 @@ impl Client {
                 writer: writer.into(),
                 epoch,
             },
-            next_seq: 0,
+            next_seq,
             events: vec![],
             bytes: 0,
             copies: self.mc.node_count().min(2) as u8,
@@ -203,6 +218,7 @@ impl Client {
             extents: None,
             refused: None,
             failed: None,
+            open: false,
         }
     }
 
@@ -221,9 +237,12 @@ impl Client {
             group: None,
             resume: cursor.clone(),
             cursor,
+            fold_at: FOLD_AT,
+            fold_after: std::time::Instant::now(),
             node: self.preferred(stream),
             nodes: None,
             chunked: None,
+            deltas: false,
             extents: None,
             refused: None,
         }
@@ -310,6 +329,30 @@ impl Client {
             .with_context(|| format!("the end of {stream} needs {need} nodes, {answered} answered"))
     }
 
+    /// What a fold of a cursor of `stream` goes by (`Control::Ends`): the answer of each of the
+    /// stream's nodes. An error if one does not answer, or is of a version before it.
+    async fn ends(&self, stream: &str) -> Result<Vec<Ends>> {
+        let its = self.mc.nodes_of(stream, self.preferred(stream)).await?;
+        let q = Control::Ends {
+            stream: stream.into(),
+        };
+        let mut out = vec![];
+        for (node, _) in its {
+            let r = self.mc.control(node, &q).await?;
+            let (ends, newest) = r
+                .ends()
+                .context("a node's answer to ends is of another kind")?;
+            let log = |writer, epoch| LogId {
+                stream: stream.into(),
+                writer,
+                epoch,
+            };
+            let ends = (ends.into_iter()).map(|(w, e, t, end)| (log(w, e), (t, end)));
+            out.push((ends.collect(), newest.into_iter().collect()));
+        }
+        Ok(out)
+    }
+
     /// Deletes the stream: every writer log of it there is, on every node, for good. Returns
     /// the epoch it is deleted below (0: there was nothing of it to delete). A producer created
     /// after this (its epoch is the clock, above any before it) writes a new stream of the
@@ -357,12 +400,23 @@ impl Client {
     /// A live feed of `stream` from `cursor` (`MeshClient::tail`), through the first node
     /// that takes it: the stored batches as they come, for a reader that waits for the
     /// stream's next event and then polls a `Consumer`.
+    ///
+    /// A feed's position (`Tail::cursor`) names a log per writer start it has seen, as a
+    /// consumer's does: a cursor of `FOLD_AT` logs or more is folded first (`fold`, by what
+    /// the stream's nodes say), so a feed opened again from where one ended goes on past any
+    /// number of starts. A fold the nodes cannot answer leaves the cursor as it is.
     pub async fn tail(&self, stream: &str, cursor: &Cursor) -> Result<crate::mesh::Tail> {
+        let mut cursor = std::borrow::Cow::Borrowed(cursor);
+        if cursor.len() >= FOLD_AT
+            && let Ok(answers) = self.ends(stream).await
+        {
+            fold(cursor.to_mut(), stream, &answers);
+        }
         let n = self.mc.node_count();
         let first = self.preferred(stream);
         let mut last = None;
         for i in 0..n {
-            let wire = cursor_to_wire(cursor, stream);
+            let wire = cursor_to_wire(&cursor, stream);
             match self.mc.tail((first + i) % n, stream, wire).await {
                 Ok(t) => return Ok(t),
                 Err(e) => last = Some(e),
@@ -455,6 +509,8 @@ pub struct Producer {
     extents: Option<extents::Encoder>,
     refused: Option<anyhow::Error>,
     failed: Option<String>,
+    /// An appendable message is open (`begin`).
+    open: bool,
 }
 
 impl Producer {
@@ -529,6 +585,9 @@ impl Producer {
     /// Buffers an event with its dedup id (live-ingestion's `redpanda-dedup-key`; empty: never
     /// deduplicated), sent as its 8-byte hash. `flush` sends it; flush when `is_full`.
     pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) {
+        if self.open {
+            return self.refuse("a message is open: commit or abort it first");
+        }
         let key = dedup_key(dedup_id);
         self.dedups |= !key.is_empty();
         if self.extents.is_some() {
@@ -561,6 +620,9 @@ impl Producer {
 
     /// Buffers an event of a compacted stream: `key` is its compaction key, kept as is.
     pub fn put(&mut self, time_us: u64, key: &[u8], payload: &[u8]) {
+        if self.open {
+            return self.refuse("a message is open: commit or abort it first");
+        }
         if self.extents.is_some() {
             return self.refuse("an extents stream is not compacted");
         }
@@ -568,6 +630,52 @@ impl Producer {
             true => self.push(time_us, key, [&[WHOLE][..], payload].concat()),
             false => self.push(time_us, key, payload.to_vec()),
         }
+    }
+
+    /// Begins an appendable message with its first part (an LLM's first tokens): one event
+    /// whose end is not known yet, sent as it is written. `append` adds to it, `commit` ends
+    /// it, `abort` drops it; nothing else is sent while it is open. A consumer that is
+    /// `set_chunked` gets it whole at its commit, one that is `set_deltas` each part as it
+    /// arrives (`chunks`, appendable messages). A chunked producer only, without extents; no
+    /// dedup id. Each part is buffered as any event: `flush` sends it.
+    pub fn begin(&mut self, time_us: u64, part: &[u8]) {
+        self.part(time_us, true, false, part)
+    }
+
+    /// Adds a part to the open message.
+    pub fn append(&mut self, time_us: u64, part: &[u8]) {
+        self.part(time_us, false, false, part)
+    }
+
+    /// Ends the open message with its last part (may be empty): readers get it whole.
+    pub fn commit(&mut self, time_us: u64, part: &[u8]) {
+        self.part(time_us, false, true, part)
+    }
+
+    /// Ends the open message without a commit: readers of whole events never see it, and
+    /// readers of deltas are told.
+    pub fn abort(&mut self, time_us: u64) {
+        match self.open {
+            true => self.push(time_us, &[], vec![ABORT]),
+            false => self.refuse("no message is open"),
+        }
+        self.open = false;
+    }
+
+    /// A part of an appendable message, as `chunks::tagged`: `opens` begins it, `closes`
+    /// commits it.
+    fn part(&mut self, time_us: u64, opens: bool, closes: bool, part: &[u8]) {
+        if !self.chunked || self.extents.is_some() {
+            return self.refuse("an appendable message takes a chunked producer, not extents");
+        }
+        if self.open == opens {
+            return self.refuse(match opens {
+                true => "a message is open: commit or abort it first",
+                false => "no message is open",
+            });
+        }
+        self.open = !closes;
+        tagged(part, CHUNK_BYTES, opens, closes).for_each(|c| self.push(time_us, &[], c));
     }
 
     fn push(&mut self, time_us: u64, key: &[u8], payload: Vec<u8>) {
@@ -697,12 +805,104 @@ impl Producer {
 /// so a stream that shares nothing reads as fast as before.
 pub const POLL_REBUILT_BYTES: usize = 16 << 20;
 
+/// A cursor this long is folded before a read (`Consumer::fold`); a shorter one costs no
+/// request.
+const FOLD_AT: usize = crate::proto::MAX_CURSOR_LOGS / 4;
+/// From this long, close to what a node takes, a fold is tried before every read, at most
+/// once a `FOLD_RETRY`: one that folds little, or that a node down holds up, is tried again
+/// while the cursor is near or over the cap and no read grows it.
+const FOLD_NEAR: usize = crate::proto::MAX_CURSOR_LOGS - FOLD_AT;
+const FOLD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When a consumer whose cursor is `len` long after a fold (`folded`: it was asked of every
+/// node) folds next: at what length, and not before when.
+fn next_fold(len: usize, folded: bool, now: std::time::Instant) -> (usize, std::time::Instant) {
+    // (once it is longer: writers that each started once fold nothing)
+    let step = if folded { FOLD_AT } else { FOLD_AT / 16 };
+    let after = if len >= FOLD_NEAR {
+        now + FOLD_RETRY
+    } else {
+        now
+    };
+    ((len + step).min(FOLD_NEAR), after)
+}
+
+/// A node's answer to `Control::Ends`: per writer log (where retention took it to, its end),
+/// per writer the epoch it fences below.
+type Ends = (BTreeMap<LogId, (u64, u64)>, BTreeMap<String, u64>);
+
+/// Folds `cursor` of `stream` by what each of its nodes says (`Client::ends`; spec/cursor/
+/// CursorBound.tla, Fold). Per writer, an epoch below the one every node fences below takes
+/// no new batch (AllNewer); one the cursor stands at the end of on every node (AllEnds,
+/// Pending) is read for good. The newest of those it names becomes the writer's mark, and
+/// every epoch at or below it is dropped from the cursor, or named at its position if it is
+/// not at its end (NameUnread).
+fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
+    let Some(((_, first), rest)) = answers.split_first() else {
+        return;
+    };
+    let mut fence = first.clone();
+    for (_, n) in rest {
+        fence.retain(|w, f| n.get(w).inspect(|&&x| *f = (*f).min(x)).is_some());
+    }
+    for (writer, f) in fence {
+        let log = |epoch| LogId {
+            stream: stream.into(),
+            writer: writer.clone(),
+            epoch,
+        };
+        let below = log(0)..log(f);
+        let done = |l: &LogId| {
+            let at = position(cursor, l).unwrap_or(0);
+            let past = |e: &Ends| e.0.get(l).is_none_or(|&(trim, end)| at.max(trim) >= end);
+            at == FOLDED || answers.iter().all(past)
+        };
+        // (the newest it names at its end, its old mark too: a fold only if it drops a log)
+        let at_end = cursor.range(below).filter(|x| done(x.0));
+        let (mark, drops) = at_end.fold((None, false), |(_, d), (l, &c)| {
+            (Some(l.epoch), d || c != FOLDED)
+        });
+        let Some(mark) = mark.filter(|_| drops) else {
+            continue;
+        };
+        let known = answers
+            .iter()
+            .flat_map(|a| a.0.range(log(0)..=log(mark)).map(|x| x.0));
+        let logs: std::collections::BTreeSet<LogId> = (cursor.range(log(0)..=log(mark)))
+            .map(|x| x.0)
+            .chain(known)
+            .cloned()
+            .collect();
+        let at: Vec<(LogId, Option<u64>)> = (logs.into_iter())
+            .map(|l| {
+                (
+                    l.clone(),
+                    (!done(&l)).then(|| position(cursor, &l).unwrap_or(0)),
+                )
+            })
+            .collect();
+        for (l, p) in at {
+            match p {
+                Some(p) => cursor.insert(l, p),
+                None => cursor.remove(&l),
+            };
+        }
+        // (a later mark of a fold when more nodes fenced more says it already)
+        if position(cursor, &log(mark)) != Some(FOLDED) {
+            cursor.insert(log(mark), FOLDED);
+        }
+    }
+}
+
 /// A reader of one stream.
 pub struct Consumer {
     client: Client,
     stream: String,
     group: Option<String>,
     cursor: Cursor,
+    /// The length of cursor that is folded next (`fold`), and not before when (`next_fold`).
+    fold_at: usize,
+    fold_after: std::time::Instant,
     node: usize,
     /// The nodes it reads from (`readers`), and until when they are good for (`NODES_AGE`).
     nodes: Option<(Vec<usize>, std::time::Instant)>,
@@ -710,6 +910,8 @@ pub struct Consumer {
     /// resume from (no later than the start of an event not yet yielded), and an error to
     /// report at the next poll.
     chunked: Option<std::collections::HashMap<LogId, Assembly>>,
+    /// A chunked consumer that yields appendable messages' parts (`set_deltas`).
+    deltas: bool,
     /// An extents consumer: each writer log's arena and event in the making.
     extents: Option<extents::Readers>,
     resume: Cursor,
@@ -725,6 +927,17 @@ impl Consumer {
     pub fn set_chunked(&mut self, on: bool) {
         self.chunked = on.then(Default::default);
         self.resume = self.cursor.clone();
+    }
+
+    /// Reads appendable messages (`Producer::begin`) part by part as they arrive: set it
+    /// before the first `poll`. It includes `set_chunked`, and `poll` yields each stored event
+    /// still tagged (`chunks::WHOLE`, `FIRST`, `MIDDLE`, `LAST` or `ABORT`, then its bytes)
+    /// with the sequence of its message's first part: an event a chunked producer cut reads
+    /// as a message committed. `cursor` and `commit` give the start of the message being
+    /// read, so a consumer that resumes gets its parts again from the first.
+    pub fn set_deltas(&mut self, on: bool) {
+        self.set_chunked(on);
+        self.deltas = on;
     }
 
     /// Reads the events an extents producer stored (`Producer::set_extents`): set it before
@@ -764,6 +977,19 @@ impl Consumer {
 
     /// One read: None when no node had a batch past the cursor.
     async fn poll_batches(&mut self, max_bytes: u32) -> Result<Option<Vec<Event>>> {
+        // a cursor that names a log per writer start is folded before a node refuses it, and
+        // one that was kept that long (a group's, a checkpoint's) before it is read from
+        let now = std::time::Instant::now();
+        if self.cursor.len() >= self.fold_at && now >= self.fold_after {
+            let answers = self.client.ends(&self.stream).await;
+            if let Ok(a) = &answers {
+                fold(&mut self.cursor, &self.stream, a);
+                fold(&mut self.resume, &self.stream, a);
+            }
+            // (ponytail: a node down holds the fold up, and a cursor over the cap its reads)
+            let len = self.cursor.len();
+            (self.fold_at, self.fold_after) = next_fold(len, answers.is_ok(), now);
+        }
         let req = Control::ReadCursor {
             stream: self.stream.clone(),
             cursor: cursor_to_wire(&self.cursor, &self.stream),
@@ -852,7 +1078,14 @@ impl Consumer {
                 out.extend(events);
                 continue;
             };
-            let a = logs.entry(b.id.log.clone()).or_default();
+            let deltas = self.deltas;
+            let a = (logs.entry(b.id.log.clone())).or_insert_with(|| {
+                if deltas {
+                    Assembly::deltas()
+                } else {
+                    Default::default()
+                }
+            });
             for e in events {
                 match a.push(e) {
                     Ok(whole) => out.extend(whole),
@@ -912,7 +1145,220 @@ mod props {
         assert_eq!(p.flying, [3].into());
     }
 
+    /// What a consumer in `mode` yields of what `p` buffered, read as one batch of its log.
+    fn read_back(p: &Producer, mode: fn(&mut Consumer)) -> (Vec<Event>, Option<u64>) {
+        let evs: Vec<(u64, &[u8], &[u8])> = (p.events.iter())
+            .map(|(t, k, v)| (*t, &k[..], &v[..]))
+            .collect();
+        let b = Batch::encode_keyed(&p.log, p.next_seq, &evs).unwrap();
+        let mut body = (b.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&b);
+        let mut c = p.client.consumer_at("s", Default::default());
+        mode(&mut c);
+        let got = c.take(body.into()).unwrap().unwrap();
+        assert!(c.refused.is_none());
+        (got, c.cursor().get(&p.log).copied())
+    }
+
+    /// Why: an appendable message is what a producer of an LLM's answer sends as it is
+    /// written: a reader of whole events gets it once, whole, at its commit, and nothing of
+    /// one aborted; a reader of deltas gets each part as it was appended (a part over a chunk
+    /// cut, and put back), with its message's sequence and how it ended.
+    #[test]
+    fn an_appendable_message_reads_back_whole_or_as_its_deltas() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        p.set_chunked(true);
+        let big = vec![7u8; CHUNK_BYTES + 3];
+        p.begin(1, b"Hel");
+        p.append(2, b"lo, ");
+        p.append(3, &big);
+        p.commit(4, b"world");
+        p.send(5, &[], b"an event");
+        p.begin(6, b"never mind");
+        p.abort(7);
+        let start = p.position().1;
+        p.begin(8, b"still writing");
+        assert!(p.refused.is_none());
+        let (whole, at) = read_back(&p, |c| c.set_chunked(true));
+        assert_eq!(
+            at,
+            Some(start),
+            "a resumed reader starts at the open message"
+        );
+        let payloads: Vec<Vec<u8>> = whole.iter().map(|e| e.payload.to_vec()).collect();
+        let message = [&b"Hello, "[..], &big, b"world"].concat();
+        assert_eq!(payloads, [message.clone(), b"an event".to_vec()]);
+        assert_eq!((whole[0].seq, whole[0].event_time_us), (0, 1));
+        let (mut deltas, at) = read_back(&p, |c| c.set_deltas(true));
+        assert_eq!(at, Some(start));
+        assert_eq!(
+            deltas.pop().map(|e| (e.seq, e.payload.to_vec())),
+            Some((start, b"\x01still writing".to_vec()))
+        );
+        let (mut shown, mut ends) = (std::collections::BTreeMap::<u64, Vec<u8>>::new(), vec![]);
+        for e in &deltas {
+            shown
+                .entry(e.seq)
+                .or_default()
+                .extend_from_slice(&e.payload[1..]);
+            if e.payload[0] != chunks::FIRST && e.payload[0] != chunks::MIDDLE {
+                ends.push((e.seq, e.payload[0]));
+            }
+        }
+        let seqs: Vec<u64> = shown.keys().copied().collect();
+        assert_eq!(shown[&0], message);
+        assert_eq!(&shown[&seqs[1]], b"an event");
+        assert_eq!(&shown[&seqs[2]], b"never mind");
+        let ended = [
+            (0, chunks::LAST),
+            (seqs[1], chunks::WHOLE),
+            (seqs[2], chunks::ABORT),
+        ];
+        assert_eq!(ends, ended);
+    }
+
+    /// Why: one message is open at a time in a writer log, and nothing else goes while it is
+    /// (an event between its parts would end it for every reader); a part with no message
+    /// open, or on a producer whose streams are not chunked or are extents, would be read as
+    /// something it is not. Each is refused, and the next `flush` says so.
+    #[tokio::test]
+    async fn a_part_out_of_place_is_refused_and_nothing_of_it_is_sent() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let fresh = |chunked: bool| {
+            let mut p = client.producer("s", "w");
+            p.set_chunked(chunked);
+            p
+        };
+        type Misuse = (&'static str, fn(&mut Producer));
+        let misuse: [Misuse; 8] = [
+            ("not chunked", |p| p.set_chunked(false)),
+            ("extents", |p| p.set_extents(Some(Default::default()))),
+            ("append, none open", |p| p.append(0, b"x")),
+            ("commit, none open", |p| p.commit(0, b"x")),
+            ("abort, none open", |p| p.abort(0)),
+            ("begin twice", |p| p.begin(0, b"x")),
+            ("send while open", |p| p.send(0, &[], b"x")),
+            ("put while open", |p| p.put(0, b"k", b"x")),
+        ];
+        for (i, (what, before)) in misuse.into_iter().enumerate() {
+            let mut p = fresh(true);
+            if i >= 5 {
+                p.begin(0, b"open");
+            }
+            let held = p.events.len();
+            before(&mut p);
+            if i < 2 {
+                p.begin(0, b"x");
+            }
+            assert_eq!(p.events.len(), held, "{what}: nothing more buffered");
+            let e = p.flush().await.expect_err(what).to_string();
+            assert!(e.contains("was not sent"), "{what}: {e}");
+        }
+    }
+
+    fn log(w: u8, epoch: u64) -> LogId {
+        LogId {
+            stream: "s".into(),
+            writer: format!("w{w}"),
+            epoch,
+        }
+    }
+
+    /// What the fold's property found (it failed first): (NameUnread) the cursor names epoch 3
+    /// of w1 only, read to its end; a node holds epoch 1 of it, one batch, and fences below 4.
+    /// The mark at 3 must not pass over epoch 1, which the cursor reads from its start.
+    #[test]
+    fn a_fold_names_an_older_epoch_it_never_read_at_its_start() {
+        let mut c: Cursor = [(log(1, 3), 0)].into();
+        let node: Ends = ([(log(1, 1), (0, 1))].into(), [("w1".to_string(), 4)].into());
+        fold(&mut c, "s", &[node]);
+        assert_eq!(c, Cursor::from([(log(1, 1), 0), (log(1, 3), FOLDED)]));
+    }
+
     proptest! {
+        /// Why: a fold drops what a cursor says of a writer's older epochs (spec/cursor/
+        /// CursorBound.tla, Fold), so it must change where the cursor reads a log only to
+        /// "nowhere", and only for an epoch below the one every node fences below (one node's
+        /// word, and the others take the older epoch's batch), that the cursor stood at the end
+        /// of on every node (one node's end, and an acknowledged batch on the others is passed
+        /// over). And it must fold what it may: of a writer it folded, nothing it names under
+        /// its mark is at its end, and the old mark is gone. A log retention took to its end
+        /// on every node is at its end (TrimDone): named, it would never move (precog#131).
+        #[test]
+        fn a_fold_reads_on_from_where_the_cursor_stood_but_epochs_read_to_their_end_everywhere(
+            named in prop::collection::btree_map((0u8..2, 1u64..7), prop_oneof![0u64..4, Just(FOLDED)], 0..8),
+            nodes in prop::collection::vec((
+                prop::collection::btree_map((0u8..2, 1u64..7), (0u64..4, 0u64..4), 0..8),
+                prop::collection::btree_map(0u8..3, 0u64..8, 0..3),
+            ), 0..4),
+        ) {
+            let old: Cursor = named.iter().map(|(&(w, e), &s)| (log(w, e), s)).collect();
+            let answers: Vec<Ends> = (nodes.iter())
+                .map(|(ends, newest)| {
+                    let ends = ends.iter().map(|(&(w, e), &(t, s))| (log(w, e), (t.min(s), s))).collect();
+                    (ends, newest.iter().map(|(&w, &e)| (format!("w{w}"), e)).collect())
+                })
+                .collect();
+            let mut new = old.clone();
+            fold(&mut new, "s", &answers);
+            let fence = |w: &str| (answers.iter().map(|a| a.1.get(w).copied().unwrap_or(0)).min())
+                .filter(|_| !answers.is_empty())
+                .unwrap_or(0);
+            // at its end on every node, from `at`
+            let past = |l: &LogId, at: u64| answers.iter().all(|a| a.0.get(l).is_none_or(|&(t, e)| at.max(t) >= e));
+            for w in 0..2u8 {
+                for e in 0..8 {
+                    let l = log(w, e);
+                    let (was, is) = (position(&old, &l).unwrap_or(0), position(&new, &l).unwrap_or(0));
+                    if was != is {
+                        prop_assert_eq!(is, FOLDED, "{:?}: {} to {}", l, was, is);
+                        prop_assert!(e < fence(&l.writer), "{:?} is not fenced on every node", l);
+                        prop_assert!(was == FOLDED || past(&l, was), "{:?} at {}: not at its end", l, was);
+                    }
+                }
+                let of = |c: &Cursor| c.iter().filter(|x| x.0.writer == format!("w{w}")).map(|(l, &s)| (l.epoch, s)).collect::<Vec<_>>();
+                let marks = |c: &Cursor| of(c).into_iter().filter(|x| x.1 == FOLDED).map(|x| x.0).collect::<Vec<_>>();
+                if of(&new) != of(&old) {
+                    let (was, is) = (marks(&old), marks(&new));
+                    prop_assert!(!is.is_empty() && is.len() <= was.len().max(1), "{:?} to {:?}", was, is);
+                    let mark = is.iter().copied().filter(|&e| e < fence(&format!("w{w}"))).max();
+                    for (e, s) in of(&new).into_iter().filter(|x| Some(x.0) < mark) {
+                        prop_assert!(!past(&log(w, e), s), "w{} epoch {} at its end, still named", w, e);
+                    }
+                }
+            }
+        }
+
+        /// Why: a cursor over what a node takes is refused every read, and grows no more, so a
+        /// fold tried again only once it is longer was never tried again (one node down at the
+        /// fold near the cap, a group's cursor over it): near the cap a fold is tried before
+        /// every read, at most once a second, and below it once the cursor is longer. A cursor
+        /// up to half the cap costs no fold request until it is longer, and is never held back;
+        /// a read carries at most a quarter of the cap more logs than the last fold left; and a
+        /// fold a node held up is tried again sooner than one every node answered.
+        #[test]
+        fn a_fold_is_tried_again_near_and_over_the_cap(len in 0usize..10_000, folded: bool) {
+            use crate::proto::MAX_CURSOR_LOGS;
+            let now = std::time::Instant::now();
+            let (at, after) = next_fold(len, folded, now);
+            prop_assert!(at < MAX_CURSOR_LOGS, "past the cap: {}", at);
+            prop_assert!(at <= len + MAX_CURSOR_LOGS / 4, "{} logs from {} before a fold", at, len);
+            if len <= MAX_CURSOR_LOGS / 2 {
+                prop_assert!(at > len && after == now, "{} from {}", at, len);
+            }
+            if len >= FOLD_NEAR {
+                prop_assert!(at <= len && after == now + FOLD_RETRY);
+            } else {
+                prop_assert!(at > len && after == now);
+            }
+            if len < MAX_CURSOR_LOGS / 2 {
+                let (held, _) = next_fold(len, false, now);
+                let (answered, _) = next_fold(len, true, now);
+                prop_assert!(held < answered, "a node down: {}, every node: {}", held, answered);
+            }
+        }
+
         /// Why: a producer sends to the stream's first node, so the append costs no hop and a
         /// stream's producers meet one dedup index; it must notice when that is no longer
         /// where its appends are taken (the node is down, or the stream moved off it), and

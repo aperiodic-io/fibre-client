@@ -1,0 +1,207 @@
+import threading
+import time
+import unittest
+
+from fake import EPOCH, Fake
+from precog import Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Unauthorized
+
+
+class Client(unittest.TestCase):
+    def door(self, **opts):
+        s = Fake(**opts)
+        self.addCleanup(s.close)
+        return s, Precog(s.url, "good", backoff=0.001)
+
+    def follow(self, s, c, stream="acme/s"):
+        """A tail in a thread, and what it has been given so far; it ends when the key does."""
+        got = []
+
+        def run():
+            with self.assertRaises(Unauthorized):
+                for page in c.tail(stream):
+                    got.extend(e.body.decode() for e in page.events)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        def until(n):
+            deadline = time.monotonic() + 10
+            while len(got) < n and time.monotonic() < deadline:
+                time.sleep(0.002)
+
+        def stop():
+            s.key = "revoked"
+            s.drop()
+            t.join(10)
+            self.assertFalse(t.is_alive())
+
+        return got, until, stop
+
+    # Why: a session is appended, then read by someone who was not there. Every event must
+    # come back whole, in order, whatever its bytes, with a position that reads on.
+    def test_a_session_appended_is_read_back_whole_page_after_page(self):
+        _, c = self.door()
+        sent = [b'{"call":0}', "ünï/cödé".encode(), bytes([0, 255, 254, 10]), b""]
+        self.assertEqual(c.append("acme/s 1", '{"call":0}'), {"writer": "http-fake", "epoch": EPOCH, "seq": 0})
+        for body in sent[1:]:
+            c.append("acme/s 1", body)
+        got, cursor = [], ""
+        while True:
+            page = c.read("acme/s 1", cursor)
+            if not page.events:
+                break
+            got += page.events
+            cursor = page.cursor
+        self.assertEqual([e.seq for e in got], [0, 1, 2, 3])
+        self.assertEqual([e.body for e in got], sent)
+        self.assertEqual((got[0].writer, got[0].epoch, got[0].time_us), ("http-fake", EPOCH, 0))
+
+    # Why: each refusal asks something different of its caller (a new key, another stream,
+    # wait, delete), so each must arrive as its own type, with what the service said.
+    def test_each_refusal_is_its_own_error(self):
+        s, c = self.door()
+        with self.assertRaisesRegex(Forbidden, "other/s") as refused:
+            c.read("other/s")
+        self.assertEqual(refused.exception.status, 403)
+        s.faults.append("507")
+        with self.assertRaises(QuotaExceeded) as refused:
+            c.append("acme/s", b"x")
+        self.assertEqual(refused.exception.status, 507)
+        s.key = "another"
+        with self.assertRaises(Unauthorized) as refused:
+            c.append("acme/s", b"x")
+        self.assertEqual(refused.exception.status, 401)
+        self.assertRaises(Unauthorized, c.list)
+        self.assertRaises(Unauthorized, next, c.tail("acme/s"))
+        self.assertTrue(issubclass(Unauthorized, PrecogError))
+
+    # Why: an append has no identity at this door, so one sent twice is stored twice. The
+    # door refuses over the rate before it reads the event: that, and nothing else, is sent
+    # again.
+    def test_an_append_is_sent_again_after_429_and_never_after_an_answer_that_was_lost(self):
+        s, c = self.door()
+        s.faults += ["429", "429"]
+        c.append("acme/s", b"once")
+        self.assertEqual(len(s.streams["acme/s"]), 1)
+        s.faults.append("503-stored")
+        with self.assertRaises(PrecogError) as failed:
+            c.append("acme/s", b"unknown")
+        self.assertEqual(failed.exception.status, 503)
+        s.faults.append("reset-stored")
+        self.assertRaises(OSError, c.append, "acme/s", b"lost")
+        self.assertEqual(len(s.streams["acme/s"]), 3)
+        s.faults += ["429"] * 9
+        patient = Precog(s.url, "good", backoff=0.001, retries=2)
+        self.assertRaises(RateLimited, patient.append, "acme/s", b"never")
+        self.assertEqual(len(s.streams["acme/s"]), 3)
+
+    # Why: a tail is how an agent's watcher follows a session for hours. A connection that
+    # drops, even in the middle of a message, must cost it no event and give it none twice.
+    def test_a_tail_resumes_from_its_last_position_after_its_connection_drops(self):
+        s, c = self.door(page_size=2)
+        for i in range(5):
+            c.append("acme/s", f"e{i}")
+        got, until, stop = self.follow(s, c)
+        until(5)
+        s.drop()
+        c.append("acme/s", "e5")
+        until(6)
+        s.drop_mid = True
+        c.append("acme/s", "e6")
+        c.append("acme/s", "e7")
+        until(8)
+        stop()
+        self.assertEqual(got, [f"e{i}" for i in range(8)])
+
+    # Why: a connection can die without a word (a NAT that forgot it). The door says
+    # "nothing new" every 15 seconds so that silence means dead: the tail connects again.
+    def test_a_tail_that_hears_nothing_connects_again(self):
+        s, _ = self.door()
+        c = Precog(s.url, "good", backoff=0.001, idle=0.05)
+        c.append("acme/s", "e0")
+        s.mute = True
+        threading.Timer(0.1, lambda: setattr(s, "mute", False)).start()
+        self.assertEqual([e.body for e in next(c.tail("acme/s")).events], [b"e0"])
+
+    def test_a_tail_starts_from_the_position_it_is_given(self):
+        _, c = self.door(page_size=2)
+        for i in range(4):
+            c.append("acme/s", f"e{i}")
+        tail = c.tail("acme/s", c.read("acme/s").cursor)
+        self.assertEqual([e.body for e in next(tail).events], [b"e2", b"e3"])
+        tail.close()
+
+    def test_streams_are_listed_and_deleted_and_usage_is_asked_for_a_period(self):
+        s, c = self.door()
+        for name in ["acme/a", "acme/b", "acme/c"]:
+            c.append(name, b"x")
+        self.assertEqual(c.list(limit=2), {"streams": ["acme/a", "acme/b"], "more": True})
+        self.assertEqual(c.list(prefix="acme/", after="acme/b"), {"streams": ["acme/c"], "more": False})
+        self.assertEqual(c.delete("acme/a"), {"deleted_below": EPOCH + 1})
+        self.assertNotIn("acme/a", s.streams)
+        self.assertEqual(c.usage(from_ms=5, to_ms=9)["appended_events"], 3)
+        self.assertEqual(s.asked, "from_ms=5&to_ms=9")
+
+    # Why: a key read from a file ends in a newline, and http.client's error for a header it
+    # will not send holds the header: the key would be in every traceback. A key is stripped,
+    # and one that still holds whitespace is refused without being repeated.
+    def test_a_key_with_a_newline_is_stripped_and_one_with_whitespace_inside_is_refused_unnamed(self):
+        s, _ = self.door()
+        Precog(s.url, "good\n", backoff=0.001).append("acme/s", b"x")
+        with self.assertRaises(ValueError) as refused:
+            Precog(s.url, "pk_SE\nCRET")
+        self.assertNotIn("SE", str(refused.exception))
+
+    # Why: a `.` or `..` segment is resolved by whatever stands before the door (and by the
+    # other clients' platforms), so the name would reach another stream than the one named.
+    def test_a_stream_name_with_a_dot_segment_is_refused_before_any_request(self):
+        s, c = self.door()
+        for name in ["acme/users/../admin", "acme/./x", "..", "acme/.."]:
+            with self.assertRaises(ValueError, msg=name):
+                c.append(name, b"x")
+            with self.assertRaises(ValueError, msg=name):
+                c.read(name)
+        self.assertEqual(s.streams, {})
+        c.append("acme/a..b/.c", b"x")
+
+    # Why: a writer log is named by its writer and epoch, and epoch 0 is one the door takes
+    # (`<writer>:0:<seq>`). Taken for none, it was the clock's, so the same arguments named
+    # another log each time (the codebase audit of 2026-11-27, finding 8).
+    def test_a_writer_of_epoch_0_writes_epoch_0(self):
+        s, c = self.door()
+        w = c.writer("acme/s", "w", 0)
+        self.assertEqual((w.writer, w.epoch), ("w", 0))
+        self.assertEqual(w.append(b"x")["epoch"], 0)
+        self.assertEqual(c.writer("acme/s", "w", 0).epoch, 0)
+        self.assertGreater(c.writer("acme/s", "w").epoch, 0)
+
+    # Why: a delete is a record above every writer, so one sent twice also deletes what was
+    # appended between the two: like an append, it is sent again only after 429.
+    def test_a_delete_is_not_sent_again_after_an_answer_that_was_lost(self):
+        s, c = self.door()
+        c.append("acme/s", b"x")
+        s.faults.append("503-stored")
+        with self.assertRaises(PrecogError) as failed:
+            c.delete("acme/s")
+        self.assertEqual((failed.exception.status, s.deletes), (503, 1))
+        s.faults.append("429")
+        c.delete("acme/s")
+        self.assertEqual(s.deletes, 2)
+
+
+    # Why: an answer of 200 whose body does not parse was cut on its way: no answer at all.
+    # A request that changes nothing is sent again, as the TypeScript SDK does; an append is
+    # not (it may be stored), and says so.
+    def test_a_200_that_does_not_parse_is_no_answer_sent_again_only_if_it_changes_nothing(self):
+        s, c = self.door()
+        c.append("acme/s", b"x")
+        s.cut_reads = 2
+        self.assertEqual([e.body for e in c.read("acme/s").events], [b"x"])
+        s.cut_reads = 9
+        with self.assertRaises(ValueError):
+            Precog(s.url, "good", backoff=0.001, retries=2).read("acme/s")
+        self.assertEqual(s.cut_reads, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

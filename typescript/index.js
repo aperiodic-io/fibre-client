@@ -1,0 +1,290 @@
+// Client of a Precog service's HTTP door (docs/ARCHITECTURE.md, "The HTTP door"). Only the
+// platform: `fetch`, a `ReadableStream` for the tail, and WebAssembly for the codec
+// (`codec.js`). Node 20.3+, Deno, Bun. (Not a
+// browser's page: the door sends no CORS headers, and a tenant's key there is anyone's.)
+
+/** The service refused a request, or answered with an error: its status and what it said. */
+export class PrecogError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = new.target.name;
+    this.status = status;
+  }
+}
+/** 401: the key is not one the service takes (unknown or revoked). */
+export class Unauthorized extends PrecogError {}
+/** 403: the stream is outside the key's prefix, or the key may not do this. */
+export class Forbidden extends PrecogError {}
+/** 429: over the tenant's append rate, still after the retries. */
+export class RateLimited extends PrecogError {}
+/** 507: the tenant is at its quota of stored bytes: delete streams. */
+export class QuotaExceeded extends PrecogError {}
+
+import { Encoder } from './codec.js';
+
+/** A writer dropped without `close` gives its encoder back when it is collected. */
+const dropped = new FinalizationRegistry((encoder) => encoder.free());
+
+const TYPED = { 401: Unauthorized, 403: Forbidden, 429: RateLimited, 507: QuotaExceeded };
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+/** A stream's name as it goes into a path: `/` stays (a name is a path under its prefix).
+ *  A `.` or `..` segment is refused: a URL resolves those before the request is sent, however
+ *  they are encoded, and the request would reach another stream than the one named. */
+function path(stream) {
+  const parts = stream.split('/');
+  if (parts.some((p) => p === '.' || p === '..')) throw new TypeError(`a stream name with a "." or ".." segment: ${stream}`);
+  return `/v1/streams/${parts.map(encodeURIComponent).join('/')}`;
+}
+
+// The door's `epoch` and `deleted_below` are u64 nanoseconds since 1970, past the integers a
+// number holds (2^53): each is quoted in the text before it is parsed, and given as a bigint.
+// (A `"` after `{` or `,` is never inside a string, where every `"` is after a `\`.)
+// ponytail: JSON.parse's reviver `context.source` does it once the floor is Node 21
+const BIG = /([{,]\s*"(?:epoch|deleted_below)"\s*:\s*)(\d+)/g;
+const parse = (text) =>
+  JSON.parse(text.replace(BIG, '$1"$2"'), (k, v) => ((k === 'epoch' || k === 'deleted_below') && typeof v === 'string' ? BigInt(v) : v));
+
+/** What a tail cannot outlast by trying again: no such host, a certificate it does not
+ *  trust (Node's codes), an answer that is not the door's. Anything else is the connection's. */
+// ponytail: Node's error codes; Deno's and Bun's when someone tails from there
+const permanent = (e) =>
+  e instanceof SyntaxError || /^(ENOTFOUND$|ERR_TLS_CERT|CERT_|UNABLE_TO_|DEPTH_ZERO|SELF_SIGNED|HOSTNAME_MISMATCH)/.test(e?.cause?.code ?? '');
+
+// ponytail: `atob` and a copy a byte; `Uint8Array.fromBase64` once the platforms have it
+function event({ text, base64, ...e }) {
+  const body = text !== undefined ? new TextEncoder().encode(text) : Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  return { ...e, body };
+}
+const page = (p) => ({ events: p.events.map(event), cursor: p.cursor });
+
+/** A parser of server-sent events: give it the text as it arrives, it returns the messages
+ *  that are complete (`id`, `data`, `event`; a comment is none). */
+export function sse() {
+  let held = '';
+  return (chunk) => {
+    const blocks = (held + chunk).split('\n\n');
+    held = blocks.pop();
+    const messages = [];
+    for (const block of blocks) {
+      const m = {};
+      for (const line of block.split('\n')) {
+        const at = line.indexOf(': ');
+        if (at > 0) m[line.slice(0, at)] = line.slice(at + 2);
+      }
+      if (m.data !== undefined) messages.push(m);
+    }
+    return messages;
+  };
+}
+
+export class Precog {
+  #url;
+  #headers;
+  #fetch;
+  #retries;
+  #backoffMs;
+  #idleMs;
+  #timeoutMs;
+
+  /** `url`: the service's (https://...). `key`: the tenant's. `retries`: how often a request
+   *  that is safe to send again is, each wait twice the last from `backoffMs`. `idleMs`: a
+   *  tail that hears nothing this long is dead (the door says "nothing new" every 15 s).
+   *  `timeoutMs`: a request (not a tail) with no answer after this long has failed. */
+  constructor({ url, key, fetch = globalThis.fetch, retries = 5, backoffMs = 200, idleMs = 45_000, timeoutMs = 60_000 }) {
+    // (a key read from a file ends in a newline; the platform's error for a header it will
+    // not send quotes the header, so a bad key is refused here, unnamed)
+    key = String(key).trim();
+    if (/[\s\x00-\x1f\x7f]/.test(key)) throw new TypeError('the key holds whitespace or a control character');
+    this.#timeoutMs = timeoutMs;
+    this.#url = url.replace(/\/+$/, '');
+    this.#headers = { authorization: `Bearer ${key}` };
+    this.#fetch = fetch;
+    this.#retries = retries;
+    this.#backoffMs = backoffMs;
+    this.#idleMs = idleMs;
+  }
+
+  /** One request, sent again while `again(status)` says its answer allows it (status 0: no
+   *  answer at all). The answer's JSON, or the error its status is. */
+  async #ask(method, at, body, again, headers = this.#headers) {
+    for (let tries = 0; ; tries++) {
+      let status = 0;
+      let said;
+      try {
+        const signal = AbortSignal.timeout(this.#timeoutMs);
+        const res = await this.#fetch(this.#url + at, { method, headers, body, signal });
+        status = res.status;
+        // (an answer of 200 that does not parse was cut on its way: no answer at all)
+        if (res.ok) return parse(await res.text().finally(() => (status = 0)));
+        said = await res.json().catch(() => ({}));
+      } catch (e) {
+        if (tries >= this.#retries || !again(0)) throw e;
+      }
+      if (status && (tries >= this.#retries || !again(status))) {
+        throw new (TYPED[status] ?? PrecogError)(status, said.error ?? `HTTP ${status}`);
+      }
+      await sleep(this.#backoffMs * 2 ** tries);
+    }
+  }
+
+  /** A request that changes nothing: sent again after any answer that is not the service's
+   *  last word. */
+  #idempotent(method, at) {
+    return this.#ask(method, at, undefined, (status) => [0, 429, 502, 503].includes(status));
+  }
+
+  /** Appends one event (a string is sent as UTF-8): where it is stored.
+   *
+   *  Stored at least once, not exactly once: the door gives an append no identity, so the
+   *  only one sent again is one the door refused before reading it (429, over the rate). An
+   *  append that fails any other way (503, a connection lost) may be stored: the caller
+   *  decides whether a second copy is worse than none. */
+  append(stream, body) {
+    return this.#ask('POST', `${path(stream)}/events`, body, (status) => status === 429);
+  }
+
+  /** A writer of `stream` that encodes its events itself and sends what each adds to what
+   *  its writer log holds: an agent's request that repeats the conversation crosses the
+   *  network as what is new in it. Each event goes under a key that names its batch, so it is
+   *  stored once however often it is sent: the same request again after no answer, 429, 502
+   *  or 503, up to `retries`. An append that still failed is sent again before the next
+   *  one, so the log has no hole. One append at a time. `writer` and `epoch` name the log
+   *  (a random name and now, in nanoseconds): two writers of one name and epoch are the same
+   *  log, and must send the same events at the same times. */
+  writer(stream, { writer = `sdk-${crypto.randomUUID().slice(0, 18)}`, epoch = BigInt(Date.now()) * 1_000_000n } = {}) {
+    const at = `${path(stream)}/events`;
+    const encoder = new Encoder();
+    let [seq, pending, queue] = [0, null, Promise.resolve()];
+    // (an event in a new log goes again from a reset: the old log's arena is not the new one's)
+    const encode = (body, time) => ({ body, time, seq, bytes: encoder.encode(seq, body) });
+    const send = async () => {
+      for (let conflicts = 0; ; conflicts++) {
+        const headers = { ...this.#headers, 'content-type': 'application/x-precog-extents',
+          'idempotency-key': `${writer}:${epoch}:${pending.seq}`, 'precog-time-us': String(pending.time) };
+        try {
+          const stored = await this.#ask('POST', at, pending.bytes, (status) => [0, 429, 502, 503].includes(status), headers);
+          [seq, pending] = [stored.next_seq, null];
+          return stored;
+        } catch (e) {
+          // 400, 413: the event's for good. It is dropped, and its bytes with it: the next
+          // event goes as a reset, at its sequence
+          if (e instanceof PrecogError && (e.status === 400 || e.status === 413)) {
+            pending = null;
+            encoder.park();
+            throw e;
+          }
+          // 409: the key names other bytes (another writer of this log): nothing of this one
+          // is stored, and it goes in a new log
+          if (!(e instanceof PrecogError && e.status === 409) || conflicts > 0) throw e;
+          [epoch, seq] = [epoch + 1n, 0];
+          encoder.park();
+          pending = encode(pending.body, pending.time);
+        }
+      }
+    };
+    const append = async (body, timeUs) => {
+      if (pending) await send();
+      pending = encode(typeof body === 'string' ? new TextEncoder().encode(body) : body, timeUs);
+      return send();
+    };
+    const w = {
+      /** Appends one event (a string is sent as UTF-8), of the time `timeUs` (now, in
+       *  microseconds since 1970): where it is stored, and `next_seq`. Appends made at once
+       *  go one after the other, in the order they were made. */
+      append: (body, { timeUs = Date.now() * 1000 } = {}) => {
+        const done = queue.then(() => append(body, timeUs));
+        queue = done.catch(() => {});
+        return done;
+      },
+      /** Gives the writer's encoder back: it appends nothing more. */
+      close: () => {
+        dropped.unregister(w);
+        encoder.free();
+      },
+      /** The writer log it writes now. */
+      get log() {
+        return { writer, epoch, seq };
+      },
+    };
+    dropped.register(w, encoder, w);
+    return w;
+  }
+
+  /** The events after `cursor` ('' is the stream's start), whole, and the position after
+   *  them. No events: the stream ends here, for now. */
+  async read(stream, { cursor = '', maxBytes } = {}) {
+    const q = new URLSearchParams({ cursor, ...(maxBytes && { max_bytes: maxBytes }) });
+    return page(await this.#idempotent('GET', `${path(stream)}/events?${q}`));
+  }
+
+  /** Follows the stream from `cursor`: each page of events as it is stored, until `signal`
+   *  aborts or the loop is left. A connection that drops is opened again from the position
+   *  after the last page given, so no event is lost and none comes twice. Throws what the
+   *  service will not change its mind about (401, 403, 400, 404), and what trying again
+   *  cannot change: no such host, a certificate it does not trust, an answer that does not
+   *  parse. */
+  async *tail(stream, { cursor = '', signal } = {}) {
+    // (a name no request can carry is the caller's error, as a read's: not a connection's)
+    const named = path(stream);
+    for (let tries = 0; !signal?.aborted; tries++) {
+      const idle = new AbortController();
+      const cut = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
+      const alive = () => setTimeout(() => idle.abort(), this.#idleMs);
+      let timer = alive();
+      try {
+        const at = `${this.#url}${named}/tail?${new URLSearchParams({ cursor })}`;
+        const res = await this.#fetch(at, { headers: this.#headers, signal: cut });
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          const said = await res.json().catch(() => ({}));
+          throw new (TYPED[res.status] ?? PrecogError)(res.status, said.error ?? `HTTP ${res.status}`);
+        }
+        if (res.ok) {
+          const [feed, text, reader] = [sse(), new TextDecoder(), res.body.getReader()];
+          for (let ended = false; !ended; ) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            clearTimeout(timer);
+            timer = alive();
+            for (const m of feed(text.decode(value, { stream: true }))) {
+              // (the door ends a tail it cannot go on with by saying why: connect again,
+              // and the answer to that says whether it is for good)
+              if ((ended = m.event === 'error')) break;
+              const p = parse(m.data);
+              cursor = p.cursor;
+              tries = 0;
+              yield page(p);
+            }
+          }
+        }
+      } catch (e) {
+        if (e instanceof PrecogError || permanent(e)) throw e;
+        // anything else is the connection's: again, from the last position
+      } finally {
+        clearTimeout(timer);
+        idle.abort();
+      }
+      if (!signal?.aborted) await sleep(this.#backoffMs * 2 ** Math.min(tries, 6));
+    }
+  }
+
+  /** Deletes the stream: everything appended to it before the delete is applied. Like an
+   *  append, sent again only after 429: a delete that was applied and is sent again also
+   *  deletes what another writer appended in between. */
+  delete(stream) {
+    return this.#ask('DELETE', path(stream), undefined, (status) => status === 429);
+  }
+
+  /** The names of the streams under `prefix` (the key's own, if it has one) that hold
+   *  something, after the name `after`; `more`: ask again after the last. */
+  list({ prefix, after, limit } = {}) {
+    const q = new URLSearchParams({ ...(prefix !== undefined && { prefix }), ...(after && { after }), ...(limit && { limit }) });
+    return this.#idempotent('GET', `/v1/streams?${q}`);
+  }
+
+  /** What the tenant used in `[fromMs, toMs)`, and the last sample of what it stores. */
+  usage({ fromMs, toMs } = {}) {
+    const q = new URLSearchParams({ ...(fromMs !== undefined && { from_ms: fromMs }), ...(toMs !== undefined && { to_ms: toMs }) });
+    return this.#idempotent('GET', `/v1/usage?${q}`);
+  }
+}

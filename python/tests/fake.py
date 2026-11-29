@@ -1,0 +1,177 @@
+"""The service's HTTP door as the tests need it (crates/gateway/src/http.rs is the real one):
+streams in memory, a position that is an index, and the faults a network has."""
+
+import base64
+import json
+import re
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+def _token(i: int) -> str:
+    return base64.urlsafe_b64encode(str(i).encode()).decode().rstrip("=")
+
+
+def _index(token: str) -> int:
+    return int(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))) if token else 0
+
+
+# An epoch as the real door's: nanoseconds since 1970, past the integers a float holds.
+EPOCH = 1795419701882271098
+
+
+def _event(body: bytes, seq: int) -> dict:
+    e = {"writer": "http-fake", "epoch": EPOCH, "seq": seq, "time_us": 0}
+    try:
+        return e | {"text": body.decode()}
+    except UnicodeDecodeError:
+        return e | {"base64": base64.b64encode(body).decode()}
+
+
+class Fake:
+    """A door on a free port. `streams` is what it stores. `faults` are taken one an append:
+    "429" and "507" refuse it unstored, "503-stored" and "reset-stored" store it and lose the
+    answer. `drop_mid`: the next tail message is cut in half and the connection with it.
+    `drop()`: every open tail's connection goes. `mute`: a tail opened now hears nothing.
+    `garble`: a tail's messages are not JSON. `cut_reads`: so many reads are answered 200 with
+    a body that does not parse."""
+
+    def __init__(self, page_size: int = 3):
+        self.streams: dict[str, list[bytes]] = {}
+        self.key, self.faults, self.drop_mid, self.mute = "good", [], False, False
+        # an encoded event's key -> its bytes, as hex
+        self.keys: dict[str, str] = {}
+        self.page_size, self.asked, self.garble, self.cut_reads = page_size, "", False, 0
+        self.changed = threading.Condition()
+        self.drops = 0
+        door = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def say(self, status: int, v: dict | bytes):
+                body = v if isinstance(v, bytes) else json.dumps(v).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                door.serve(self)
+
+            do_POST = do_DELETE = do_GET
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def close(self):
+        self.drop()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def drop(self):
+        with self.changed:
+            self.drops += 1
+            self.changed.notify_all()
+
+    def page(self, name: str, at: int) -> dict:
+        got = self.streams.get(name, [])[at : at + self.page_size]
+        events = [_event(b, at + i) for i, b in enumerate(got)]
+        return {"events": events, "cursor": _token(at + len(got))}
+
+    def serve(self, h: BaseHTTPRequestHandler):
+        drops = self.drops  # (before the key is looked at: a tail of a key since revoked ends)
+        u = urlsplit(h.path)
+        q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        body = h.rfile.read(int(h.headers.get("Content-Length", 0)))
+        if h.headers.get("Authorization") != f"Bearer {self.key}":
+            return h.say(401, {"error": "a tenant's token"})
+        if u.path == "/v1/usage":
+            self.asked = u.query
+            return h.say(200, {"requests": 1, "appended_events": 3, "appended_bytes": 0,
+                               "read_bytes": 0, "stored": None, "stored_at_ms": 0})
+        if u.path == "/v1/streams":
+            prefix, after, limit = q.get("prefix", "acme/"), q.get("after", ""), int(q.get("limit", 100))
+            names = sorted(n for n in self.streams if n.startswith(prefix) and n > after)
+            return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
+        m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail)?", u.path)
+        if not m:
+            return h.say(404, {"error": "no such request"})
+        name, what = unquote(m[1]), m[2]
+        if not name.startswith("acme/"):
+            return h.say(403, {"error": f"forbidden: {name}"})
+        at = _index(q.get("cursor") or h.headers.get("Last-Event-ID", ""))
+        if h.command == "DELETE" and not what:
+            fault = self.faults.pop(0) if self.faults else None
+            if fault == "429":
+                return h.say(429, {"error": "over the rate: try again"})
+            self.streams.pop(name, None)
+            self.deletes = getattr(self, "deletes", 0) + 1
+            if fault == "503-stored":
+                return h.say(503, {"error": "no answer in time"})
+            return h.say(200, {"deleted_below": EPOCH + 1})
+        if h.command == "POST" and what == "/events":
+            fault = self.faults.pop(0) if self.faults else None
+            if fault == "429":
+                return h.say(429, {"error": "over the append rate: try again"})
+            if fault == "507":
+                return h.say(507, {"error": "the tenant stores 9 of 5 bytes: delete streams"})
+            if fault == "413":
+                return h.say(413, {"error": "an event over 64 MiB"})
+            at = None
+            if h.headers.get("Content-Type") == "application/x-precog-extents":
+                # an encoded event under its key, one sequence
+                key = h.headers["Idempotency-Key"]
+                writer, epoch, seq = key.split(":")
+                at = {"writer": writer, "epoch": int(epoch), "seq": int(seq), "next_seq": int(seq) + 1}
+                had = self.keys.get(key)
+                if had is not None and had != body.hex():
+                    return h.say(409, {"error": "the key names other bytes"})
+                if had is not None:
+                    body = None
+                self.keys[key] = body.hex() if body is not None else had
+            with self.changed:
+                events = self.streams.setdefault(name, [])
+                if body is not None:
+                    events.append(body)
+                self.changed.notify_all()
+            if fault == "reset-stored":
+                return h.connection.shutdown(socket.SHUT_RDWR)
+            if fault == "503-stored":
+                return h.say(503, {"error": "no answer in time"})
+            return h.say(200, at or {"writer": "http-fake", "epoch": EPOCH, "seq": len(events) - 1})
+        if h.command == "GET" and what == "/events":
+            if self.cut_reads:
+                self.cut_reads -= 1
+                return h.say(200, b'{"events":')
+            return h.say(200, self.page(name, at))
+        if h.command == "GET" and what == "/tail":
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(b": nothing new\n\n")
+            mute = self.mute  # (a connection that died without saying so)
+            try:
+                while True:
+                    with self.changed:
+                        while drops == self.drops and (mute or at >= len(self.streams.get(name, []))):
+                            self.changed.wait()
+                        if drops != self.drops:
+                            return  # (the handler's return closes the connection)
+                        p = self.page(name, at)
+                        cut, self.drop_mid = self.drop_mid, False
+                    at += len(p["events"])
+                    data = '{"events":' if self.garble else json.dumps(p)
+                    message = f"id: {p['cursor']}\ndata: {data}\n\n".encode()
+                    if cut:
+                        return h.wfile.write(message[: len(message) // 2])
+                    h.wfile.write(message)
+            except OSError:
+                return
+        h.say(404, {"error": "no such request"})

@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install 1.90.0 --profile minimal
-      - run: cargo +1.90.0 build --all-targets --all-features --locked
+      - run: cargo +1.90.0 build --all-targets --all-features
   go:
     runs-on: ubuntu-latest
     timeout-minutes: 20

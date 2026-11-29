@@ -249,6 +249,50 @@ type controlResp struct {
 	Op      string        `json:"op"`
 	Cursor  *wireCursor   `json:"cursor"`
 	Entries [][2][]uint16 `json:"entries"` // Vec<(Vec<u8>, Vec<u8>)>: arrays of numbers
+	// ends: per writer log [writer, epoch, trimmed, end]; per writer [writer, the epoch it
+	// fences below]
+	Ends   [][4]json.RawMessage `json:"ends"`
+	Newest [][2]json.RawMessage `json:"newest"`
+	Nodes  []member             `json:"nodes"`
+}
+
+// member is one of a stream's nodes (`Control::Nodes`): an empty addr is the node that answered.
+type member struct {
+	ID     uint32 `json:"id"`
+	Domain string `json:"domain"`
+	Addr   string `json:"addr"`
+}
+
+// ends is a node's answer to `Control::Ends` (Rust's `Ends`): per writer log where retention
+// took it to and its end, per writer the epoch it fences below.
+type ends struct {
+	logs   map[Log][2]uint64
+	fences map[string]uint64
+}
+
+func (r *controlResp) ends() (ends, error) {
+	a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
+	if r.Op != "ends" {
+		return a, fmt.Errorf("precog: a node's answer to ends is %s", r.Op)
+	}
+	for _, e := range r.Ends {
+		var l Log
+		var trim, end uint64
+		if err := errors.Join(json.Unmarshal(e[0], &l.Writer), json.Unmarshal(e[1], &l.Epoch),
+			json.Unmarshal(e[2], &trim), json.Unmarshal(e[3], &end)); err != nil {
+			return a, err
+		}
+		a.logs[l] = [2]uint64{trim, end}
+	}
+	for _, n := range r.Newest {
+		var w string
+		var f uint64
+		if err := errors.Join(json.Unmarshal(n[0], &w), json.Unmarshal(n[1], &f)); err != nil {
+			return a, err
+		}
+		a.fences[w] = f
+	}
+	return a, nil
 }
 
 func (r *controlResp) entries() []Entry {
