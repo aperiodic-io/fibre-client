@@ -933,17 +933,24 @@ fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
 /// node, up to its end (spec/cursor/CursorBound.tla, Forget: ForgetAll, ForgetTaken). A node
 /// that does not know one holds nothing of it; no answer says nothing is gone.
 fn gone(cursor: &Cursor, answers: &[Ends]) -> std::collections::BTreeSet<LogId> {
-    // (it, or a later epoch of its writer, at the mark: the fold's)
-    let marked = |l: &LogId| {
-        let mut later = cursor.range(l..).take_while(|x| x.0.writer == l.writer);
-        later.any(|x| *x.1 == FOLDED)
-    };
     let took = |l: &LogId, a: &Ends| a.0.get(l).is_none_or(|&(trim, end)| trim >= end);
-    (cursor.keys())
-        .filter(|l| !answers.is_empty() && !marked(l))
-        .filter(|l| answers.iter().all(|a| took(l, a)))
-        .cloned()
-        .collect()
+    let mut out = std::collections::BTreeSet::new();
+    if answers.is_empty() {
+        return out;
+    }
+    // (it, or a later epoch of its writer, at the mark: the fold's). A cursor is in writer
+    // then epoch order, so one pass from its end knows whether a later epoch is the mark.
+    let (mut writer, mut marked) = (None, false);
+    for (l, &at) in cursor.iter().rev() {
+        if writer != Some((&l.stream, &l.writer)) {
+            (writer, marked) = (Some((&l.stream, &l.writer)), false);
+        }
+        marked |= at == FOLDED;
+        if !marked && answers.iter().all(|a| took(l, a)) {
+            out.insert(l.clone());
+        }
+    }
+    out
 }
 
 /// Drops from `cursor` the logs of writers that are not fenced (a writer that never comes
@@ -1509,6 +1516,35 @@ mod props {
         let mut f = marked.clone();
         forget(&mut f, &[vec![node(3, 3)], vec![node(3, 3)]]);
         assert_eq!(f, marked);
+    }
+
+    /// Why: every poll of a reader asks which of its cursor's logs are gone, once per round. A
+    /// position names up to `MAX_CURSOR_LOGS` logs, all of one writer after a rollout that
+    /// kept its name, and `gone` looked for the writer's mark from each log over every later
+    /// one: a first poll from such a position took seconds (the gateway's tail from a
+    /// 4,096-log position, 6.5-7.6 s under CI's coverage build). Measured as growth, not
+    /// against a clock: 32 times the logs take about 40 times as long (n log n), and took
+    /// about 1,000. The bound, 180 (32^1.5), leaves room for a loaded machine, which
+    /// preempts the long run more often than the short one.
+    #[test]
+    fn asking_what_is_gone_of_a_long_cursor_is_not_quadratic() {
+        let ask = |n: u64| {
+            let c: Cursor = (0..n).map(|e| (log(0, e), 0)).collect();
+            let all: Ends = (
+                c.keys().map(|l| (l.clone(), (1, 1))).collect(),
+                BTreeMap::new(),
+            );
+            let t = std::time::Instant::now();
+            assert_eq!(gone(&c, &[all.clone(), all]).len() as u64, n);
+            t.elapsed()
+        };
+        // the fastest of three: a pause of the machine is not the code's
+        let fastest = |n| ask(n).min(ask(n)).min(ask(n));
+        let (small, large) = (fastest(128), fastest(4096));
+        assert!(
+            large < 180 * small,
+            "{small:?} for 128 logs, {large:?} for 4,096"
+        );
     }
 
     proptest! {

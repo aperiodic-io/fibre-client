@@ -345,3 +345,32 @@ func TestRoundsAreAskedWhileALogIsGoneUpToOneMoreThanNodes(t *testing.T) {
 		}
 	}
 }
+
+// Why: every poll asks which of its cursor's logs are gone, once per round, and a position
+// names up to 4,096 logs, all of one writer after a rollout that kept its name. gone looked
+// for the writer's mark over the whole cursor for each log: a first poll from such a position
+// took seconds. Measured as growth, not against a clock: 32 times the logs take about 40
+// times as long (n log n), and took about 1,000. The bound, 180 (32^1.5), leaves room for a
+// loaded machine, which preempts the long run more often than the short one.
+func TestAskingWhatIsGoneOfALongCursorIsNotQuadratic(t *testing.T) {
+	ask := func(n uint64) time.Duration {
+		c, all := Cursor{}, ends{logs: map[Log][2]uint64{}}
+		for e := range n {
+			c[lg(0, e)] = 0
+			all.logs[lg(0, e)] = [2]uint64{1, 1}
+		}
+		best := time.Duration(1 << 62)
+		for range 3 {
+			t0 := time.Now()
+			if got := len(gone(c, []ends{all, all})); uint64(got) != n {
+				t.Fatalf("%d of %d gone", got, n)
+			}
+			best = min(best, time.Since(t0))
+		}
+		return best
+	}
+	small, large := ask(128), ask(4096)
+	if large >= 180*small {
+		t.Fatalf("%v for 128 logs, %v for 4,096", small, large)
+	}
+}

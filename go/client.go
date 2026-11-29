@@ -907,16 +907,19 @@ func gone(cursor Cursor, answers []ends) map[Log]bool {
 	if len(answers) == 0 {
 		return out
 	}
+	// each writer's mark: its latest epoch at folded (a log under it is the fold's)
+	mark := map[string]uint64{}
+	for m, s := range cursor {
+		if e, ok := mark[m.Writer]; s == folded && (!ok || m.Epoch > e) {
+			mark[m.Writer] = m.Epoch
+		}
+	}
 	for l, at := range cursor {
 		if at == folded {
 			continue
 		}
-		took := true
-		for m, s := range cursor {
-			if m.Writer == l.Writer && s == folded && m.Epoch > l.Epoch {
-				took = false
-			}
-		}
+		e, marked := mark[l.Writer]
+		took := !marked || e < l.Epoch
 		for _, a := range answers {
 			if te, ok := a.logs[l]; ok && te[0] < te[1] {
 				took = false
