@@ -43,7 +43,7 @@ func nodeBinary(t *testing.T) string {
 		bin = "../../target/release/precog-node" // precog's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no precog-node at %s (in precog: cargo build --release -p precog-mesh --bin precog-node; else set PRECOG_NODE: the binary is in ghcr.io/aperiodic-io/precog at /usr/local/bin/precog-node)", bin)
+		t.Skipf("no precog-node at %s (in precog: cargo build --release -p precog-cluster --bin precog-node; else set PRECOG_NODE: the binary is in ghcr.io/aperiodic-io/precog at /usr/local/bin/precog-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs

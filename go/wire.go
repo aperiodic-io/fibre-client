@@ -1,6 +1,6 @@
 package precog
 
-// Precog's native wire formats, as precog's crates/mesh/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
+// Precog's native wire formats, as precog's crates/wire/src/proto.rs and rpc.rs define them (src/proto.rs and src/rpc.rs here).
 //
 //	frame := u32 len | u8 kind | u64 req_id | body           (len covers kind..body)
 //	batch := "PCB2" | u16 len | stream | u16 len | writer | u64 epoch | u64 first_seq
