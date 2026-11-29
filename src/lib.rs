@@ -457,6 +457,23 @@ impl Client {
         Err(last.expect("at least one node")).context("no node took the feed")
     }
 
+    /// A live feed of a set of streams (`MeshClient::subscribe_many`, #273), through the first
+    /// node that takes it from the first stream's preferred one: one feed for any number of
+    /// streams, where `tail`s are one feed each. The node carries the members it does not
+    /// hold. When it ends, open it again with `Many::members`.
+    pub async fn subscribe_many(&self, streams: &[String]) -> Result<crate::mesh::Many> {
+        let n = self.mc.node_count();
+        let first = streams.first().map_or(0, |s| self.preferred(s));
+        let mut last = None;
+        for i in 0..n {
+            match self.mc.subscribe_many((first + i) % n, streams).await {
+                Ok(m) => return Ok(m),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("at least one node")).context("no node took the feed")
+    }
+
     /// One event of an extents stream, rebuilt by a node: for a reader that does not hold
     /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
     /// number as a consumer yields it. `None`: retention took the event, or the start of the
@@ -1215,6 +1232,70 @@ impl Consumer {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: a feed of several streams opens as a tail does (`Client::subscribe_many`): on the
+    /// first stream's preferred node, and on the next when that one is not up; with none up,
+    /// it says so.
+    #[tokio::test]
+    async fn a_feed_of_several_streams_opens_on_the_next_node_when_its_own_is_down() {
+        use crate::proto::{FeedChanged, Frame, SubscribeMany};
+        use tokio::io::AsyncWriteExt;
+        // (a port nothing listens on: refused at once)
+        let dead = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("tcp://{}", l.local_addr().unwrap())
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = bytes::BytesMut::new();
+                while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                    let out = match f.kind {
+                        Kind::Hello => Frame::new(Kind::Ack, f.req_id, Bytes::new()),
+                        _ => {
+                            let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
+                            let done = FeedChanged {
+                                added: ch.add,
+                                ..Default::default()
+                            };
+                            let body = serde_json::to_vec(&done).unwrap();
+                            Frame::new(Kind::ControlResp, f.req_id, body.into())
+                        }
+                    };
+                    let mut b = bytes::BytesMut::new();
+                    out.encode_into(&mut b);
+                    c.write_all(&b).await.unwrap();
+                }
+            }
+        });
+        let nodes = [dead(), up, dead()];
+        let client = Client::connect(&nodes, "t").unwrap();
+        // a stream whose preferred node is each of the dead ones: the next is up, or the one after
+        for want in [0, 2] {
+            let s = (0..64)
+                .map(|i| format!("s{i}"))
+                .find(|s| client.preferred(s) == want)
+                .unwrap();
+            let mut many = client
+                .subscribe_many(std::slice::from_ref(&s))
+                .await
+                .unwrap();
+            many.next().await.unwrap().unwrap();
+            assert_eq!(
+                many.members().iter().collect::<Vec<_>>(),
+                [&s],
+                "node {want}"
+            );
+        }
+        let none = Client::connect(&[dead(), dead()], "t").unwrap();
+        let e = none
+            .subscribe_many(&["s".into()])
+            .await
+            .err()
+            .expect("none up");
+        assert!(e.to_string().contains("no node took the feed"), "{e}");
+    }
 
     /// Why: a failed append says nothing of the batches still in flight. Forgetting their ids
     /// with it let the application's re-send of an event (most likely right after an error)

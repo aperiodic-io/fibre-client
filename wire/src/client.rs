@@ -371,6 +371,24 @@ impl MeshClient {
         Ok((c, id, rx))
     }
 
+    /// Opens a live feed of a set of streams on one node (`Kind::SubscribeMany`, #273), on a
+    /// connection of its own: the node carries the members it does not hold. `Many` says what
+    /// its set is as each part of a change is answered, so a reader whose feed ended (its
+    /// node, or one carrying a member, gone) opens it again with `Many::members`, anywhere.
+    pub async fn subscribe_many(&self, node: usize, streams: &[String]) -> Result<Many> {
+        let first = SubscribeMany {
+            add: streams.to_vec(),
+            remove: vec![],
+        };
+        let (conn, id, rx) = self.subscribe_many_raw(node, &first).await?;
+        Ok(Many {
+            conn,
+            id,
+            rx,
+            members: Default::default(),
+        })
+    }
+
     /// Opens a live feed of `stream` on one node from `cursor` (empty: the stream's start):
     /// every batch a cursor read from there gives, then every batch after, per writer log in
     /// sequence (`Subscribe::cursor`). `Tail::cursor` is the position after the last batch
@@ -450,6 +468,63 @@ impl Tail {
         (self.at.iter())
             .map(|((writer, epoch), next)| (writer.clone(), *epoch, *next))
             .collect()
+    }
+}
+
+/// A live feed of a set of streams (`MeshClient::subscribe_many`).
+pub struct Many {
+    conn: Arc<RpcClient>,
+    id: u64,
+    rx: tokio::sync::mpsc::Receiver<Frame>,
+    members: std::collections::BTreeSet<String>,
+}
+
+/// What a feed of several streams gives: a member's batch, or a part of a change's answer.
+#[derive(Debug)]
+pub enum Fed {
+    Batch(Batch),
+    Changed(FeedChanged),
+}
+
+impl Many {
+    /// Adds and removes members (removes first). It is answered in parts, in order with the
+    /// batches: one from the feed's node, one from each node carrying some of them.
+    pub async fn change(&self, add: &[String], remove: &[String]) -> Result<()> {
+        let c = SubscribeMany {
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+        };
+        let body = Bytes::from(serde_json::to_vec(&c)?);
+        self.conn
+            .again(Frame::new(Kind::SubscribeMany, self.id, body))
+            .await
+    }
+
+    /// The next batch or answer; an error when the feed ended and its node said why, `None`
+    /// when its connection went: open it again with `members`.
+    pub async fn next(&mut self) -> Option<Result<Fed>> {
+        let f = self.rx.recv().await?;
+        Some(match f.kind {
+            Kind::Push => Batch::parse(f.body).map(Fed::Batch),
+            Kind::ControlResp => serde_json::from_slice::<FeedChanged>(&f.body)
+                .map_err(anyhow::Error::from)
+                .map(|c| {
+                    for s in &c.removed {
+                        self.members.remove(s);
+                    }
+                    self.members.extend(c.added.iter().cloned());
+                    Fed::Changed(c)
+                }),
+            _ => Err(anyhow::anyhow!(
+                "feed ended: {}",
+                String::from_utf8_lossy(&f.body)
+            )),
+        })
+    }
+
+    /// The members, as the answers so far say.
+    pub fn members(&self) -> &std::collections::BTreeSet<String> {
+        &self.members
     }
 }
 
@@ -605,6 +680,98 @@ mod props {
         };
         let evs: Vec<(u64, &[u8])> = (0..n).map(|_| (1, &b"x"[..])).collect();
         Batch::parse(Batch::encode(&log, first, &evs).unwrap()).unwrap()
+    }
+
+    /// A node over TCP that answers a feed of several streams as one does: each change with
+    /// what it added and removed, then a batch of each stream it added, and the feed's end
+    /// (`Kind::Error`, then its connection closed) on a change that adds "end".
+    async fn stand_in() -> Addr {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut buf = bytes::BytesMut::new();
+            while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                let mut out = bytes::BytesMut::new();
+                if f.kind == Kind::Hello {
+                    Frame::new(Kind::Ack, f.req_id, Bytes::new()).encode_into(&mut out);
+                } else {
+                    let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
+                    if ch.add.iter().any(|s| s == "end") {
+                        Frame::new(Kind::Error, f.req_id, "gone".into()).encode_into(&mut out);
+                        c.write_all(&out).await.unwrap();
+                        return;
+                    }
+                    let done = FeedChanged {
+                        added: ch.add.clone(),
+                        removed: ch.remove,
+                        refused: vec![],
+                    };
+                    let body = serde_json::to_vec(&done).unwrap();
+                    Frame::new(Kind::ControlResp, f.req_id, body.into()).encode_into(&mut out);
+                    for s in ch.add {
+                        let log = LogId {
+                            stream: s,
+                            writer: "w".into(),
+                            epoch: 1,
+                        };
+                        let b = Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap();
+                        Frame::new(Kind::Push, f.req_id, b).encode_into(&mut out);
+                    }
+                }
+                c.write_all(&out).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    /// Why: a reader of a feed of several streams opens it again with the set its answers
+    /// said (`Many::members`): each change goes to the node as asked, each answer adds and
+    /// removes what it names, a batch is a batch, and the node's end is an error, then none.
+    #[test]
+    fn a_feed_of_several_streams_keeps_its_members_by_its_answers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = MeshClient::new(vec![stand_in().await], String::new()).unwrap();
+            let mut many = client
+                .subscribe_many(0, &["a".into(), "b".into()])
+                .await
+                .unwrap();
+            {
+                let mut next = async || {
+                    let f = tokio::time::timeout(Duration::from_secs(5), many.next()).await;
+                    f.expect("the feed is late")
+                };
+                let Some(Ok(Fed::Changed(c))) = next().await else {
+                    panic!("not an answer")
+                };
+                assert_eq!(c.added, ["a", "b"]);
+                for s in ["a", "b"] {
+                    let Some(Ok(Fed::Batch(b))) = next().await else {
+                        panic!("not a batch")
+                    };
+                    assert_eq!(b.id.log.stream, s);
+                }
+            }
+            let set = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
+            assert_eq!(many.members(), &set(&["a", "b"]));
+            many.change(&["c".into()], &["a".into()]).await.unwrap();
+            let f = tokio::time::timeout(Duration::from_secs(5), many.next()).await;
+            let Some(Ok(Fed::Changed(c))) = f.unwrap() else {
+                panic!("not an answer")
+            };
+            assert_eq!((c.added, c.removed), (vec!["c".into()], vec!["a".into()]));
+            assert_eq!(many.members(), &set(&["b", "c"]));
+            many.next().await.unwrap().unwrap();
+            many.change(&["end".into()], &[]).await.unwrap();
+            let e = many.next().await.unwrap().unwrap_err();
+            assert!(e.to_string().contains("feed ended: gone"), "{e}");
+            assert!(many.next().await.is_none(), "its connection closed");
+            assert_eq!(many.members(), &set(&["b", "c"]), "the set to open again");
+        });
     }
 
     /// Why: an append whose nodes cannot be reached is retried until `append_deadline`, and

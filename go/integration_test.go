@@ -449,3 +449,73 @@ func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 		t.Fatalf("a cursor of %d logs after a poll", n)
 	}
 }
+
+// One feed follows a set of streams (#273): its answers say its set, it gets each member's
+// events, and when the node it is on is killed it ends, and opened again with its set on
+// another node it goes on.
+func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	streams := []string{"follow.a", "follow.b"}
+	next := func(f *Follow) ([]Event, *Changed) {
+		evs, ch, err := f.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return evs, ch
+	}
+	open := func(set []string) *Follow {
+		f, err := cl.Follow(ctx, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for strings.Join(f.Members(), ",") != strings.Join(set, ",") {
+			if evs, _ := next(f); evs != nil {
+				t.Fatalf("a batch before its member's answer: %v", evs)
+			}
+		}
+		return f
+	}
+	f := open(streams)
+	send := func(stream, payload string) {
+		p := cl.Producer(stream, "w")
+		p.Send(1, nil, []byte(payload))
+		if err := p.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := func(f *Follow, n int) map[string]string {
+		seen := map[string]string{}
+		for len(seen) < n {
+			evs, _ := next(f)
+			for _, e := range evs {
+				seen[e.Stream] = string(e.Payload)
+			}
+		}
+		return seen
+	}
+	send("follow.a", "a0")
+	send("follow.b", "b0")
+	if g := got(f, 2); g["follow.a"] != "a0" || g["follow.b"] != "b0" {
+		t.Fatalf("got %v", g)
+	}
+	if err := f.Change(nil, []string{"follow.a"}); err != nil {
+		t.Fatal(err)
+	}
+	for strings.Join(f.Members(), ",") != "follow.b" {
+		next(f)
+	}
+	// its node killed: the feed ends; opened again with its set, it goes on
+	c.kill(cl.preferred("follow.a"))
+	if _, _, err := f.Next(ctx); err == nil {
+		t.Fatal("the feed went on past its node")
+	}
+	f = open(f.Members())
+	defer f.Close()
+	send("follow.b", "b1")
+	if g := got(f, 1); g["follow.b"] != "b1" {
+		t.Fatalf("got %v", g)
+	}
+}

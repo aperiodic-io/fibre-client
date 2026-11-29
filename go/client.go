@@ -145,9 +145,12 @@ type conn struct {
 	wmu     sync.Mutex
 	mu      sync.Mutex
 	pending map[uint64]chan frame
-	nextID  uint64
-	err     error
-	done    chan struct{}
+	// a live feed's frames, by its req_id (its reader takes them: a full one holds this
+	// connection's reads, and so the node's sends)
+	feeds  map[uint64]chan frame
+	nextID uint64
+	err    error
+	done   chan struct{}
 }
 
 type frame struct {
@@ -161,7 +164,7 @@ func dial(ctx context.Context, addr, token string) (*conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &conn{nc: nc, pending: map[uint64]chan frame{}, nextID: 1, done: make(chan struct{})}
+	c := &conn{nc: nc, pending: map[uint64]chan frame{}, feeds: map[uint64]chan frame{}, nextID: 1, done: make(chan struct{})}
 	go c.readLoop()
 	body, _ := json.Marshal(hello{Token: token})
 	// the node answers an accepted hello with an empty Ack and closes the connection otherwise
@@ -196,11 +199,18 @@ func (c *conn) readLoop() {
 		}
 		id := binary.LittleEndian.Uint64(hdr[5:13])
 		c.mu.Lock()
-		ch := c.pending[id]
+		ch, call := c.pending[id]
 		delete(c.pending, id)
+		if !call {
+			ch = c.feeds[id]
+		}
 		c.mu.Unlock()
 		if ch != nil {
-			ch <- frame{hdr[4], body}
+			select {
+			case ch <- frame{hdr[4], body}:
+			case <-c.done:
+				return
+			}
 		}
 	}
 }
@@ -254,6 +264,17 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 		forget()
 		return frame{}, ctx.Err()
 	}
+}
+
+// send writes one frame on id, as a feed's change.
+func (c *conn) send(kind byte, id uint64, body []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	if err != nil {
+		c.fail(err)
+	}
+	return err
 }
 
 // Client talks to every node of one cluster; connections are opened on first use.
@@ -1006,5 +1027,106 @@ func (c *Consumer) Commit(ctx context.Context) error {
 	if r.Op != "committed" {
 		return fmt.Errorf("precog: unexpected %s response", r.Op)
 	}
+	return nil
+}
+
+// Follow is a live feed of a set of streams on one node, on a connection of its own; the
+// node carries the streams it does not hold (#273). One feed takes any number of streams.
+type Follow struct {
+	c       *conn
+	id      uint64
+	ch      chan frame
+	members map[string]bool
+}
+
+// Follow opens a feed of streams on the first node that takes it, from the first stream's
+// preferred one. When it ends (Next's error), open it again with Members.
+func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error) {
+	body, _ := json.Marshal(subscribeMany{Add: streams})
+	first := 0
+	if len(streams) > 0 {
+		first = cl.preferred(streams[0])
+	}
+	var last error
+	for i := range cl.links {
+		f, err := cl.follow(ctx, (first+i)%len(cl.links), body)
+		if err == nil {
+			return f, nil
+		}
+		last = err
+	}
+	return nil, fmt.Errorf("precog: no node took the feed: %w", last)
+}
+
+func (cl *Client) follow(ctx context.Context, i int, body []byte) (*Follow, error) {
+	c, err := dial(ctx, cl.addrs[i], cl.token)
+	if err != nil {
+		return nil, err
+	}
+	f := &Follow{c: c, ch: make(chan frame, 64), members: map[string]bool{}}
+	c.mu.Lock()
+	f.id = c.nextID
+	c.nextID++
+	c.feeds[f.id] = f.ch
+	c.mu.Unlock()
+	if err := c.send(kindSubscribeMany, f.id, body); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// Change adds and removes streams (removes first); Next gives its answer's parts.
+func (f *Follow) Change(add, remove []string) error {
+	body, _ := json.Marshal(subscribeMany{Add: add, Remove: remove})
+	return f.c.send(kindSubscribeMany, f.id, body)
+}
+
+// Next gives the feed's next batch of events of one stream, or a part of a change's answer:
+// one of the two. An error: the feed ended (open it again with Members).
+func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
+	var fr frame
+	select {
+	case fr = <-f.ch:
+	case <-f.c.done:
+		return nil, nil, f.c.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	switch fr.kind {
+	case kindPush:
+		b, err := parseBatch(fr.body)
+		if err != nil {
+			return nil, nil, err
+		}
+		return b.events, nil, nil
+	case kindControlResp:
+		var ch Changed
+		if err := json.Unmarshal(fr.body, &ch); err != nil {
+			return nil, nil, err
+		}
+		for _, s := range ch.Removed {
+			delete(f.members, s)
+		}
+		for _, s := range ch.Added {
+			f.members[s] = true
+		}
+		return nil, &ch, nil
+	}
+	return nil, nil, fmt.Errorf("precog: feed ended: %s", fr.body)
+}
+
+// Members is the feed's set, as its answers so far say.
+func (f *Follow) Members() []string {
+	out := make([]string, 0, len(f.members))
+	for s := range f.members {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Close ends the feed and its connection.
+func (f *Follow) Close() error {
+	f.c.fail(errors.New("closed"))
 	return nil
 }

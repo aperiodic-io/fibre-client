@@ -29,6 +29,10 @@ const (
 	kindControlResp = 6
 	kindError       = 7
 	kindBatches     = 8
+	kindPush        = 10
+	// a live feed of a set of streams: its first frame opens it, later ones on its req_id
+	// change the set (#273)
+	kindSubscribeMany = 12
 
 	maxFrameBytes = 16 << 20
 	maxBatchBytes = 8 << 20
@@ -238,6 +242,21 @@ type control struct {
 	Cursor   *wireCursor `json:"cursor,omitempty"`
 	MaxBytes *uint32     `json:"max_bytes,omitempty"`
 	TimeMs   *uint64     `json:"time_ms,omitempty"`
+}
+
+// subscribeMany is a change of a feed of several streams' set: removes first.
+type subscribeMany struct {
+	Add    []string `json:"add,omitempty"`
+	Remove []string `json:"remove,omitempty"`
+}
+
+// Changed is what a change of a Follow's set did: one part of its answer (one from the feed's
+// node, one from each node carrying some of its streams), each naming its streams. Refused
+// pairs a stream with why.
+type Changed struct {
+	Added   []string    `json:"added"`
+	Removed []string    `json:"removed"`
+	Refused [][2]string `json:"refused"`
 }
 
 type hello struct {
