@@ -4,6 +4,8 @@
 //! `ctypes` (`clients/python/libprecog_codec.so`). No allocator is shared with the host: it
 //! asks for room (`precog_alloc`), writes the event there, and reads the encoded event from
 //! the encoder's own buffer (`precog_out`) until the next call.
+// (a C ABI is unsafe code throughout: every export takes the host's pointers)
+#![allow(unsafe_code)]
 use precog_extents::{Encoder, Extents};
 
 /// An encoder and the last event it encoded.

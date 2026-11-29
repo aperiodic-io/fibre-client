@@ -17,5 +17,11 @@ sessions = ["dep:proptest"]
 [dev-dependencies]
 proptest = "1"
 
+
 [lints.rust]
+unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -1,5 +1,6 @@
 //! Shared wire protocol, RPC framing, TLS transport, placement, chunking, cursor, extents
 //! reader, control-plane wire commands, and low-level mesh client.
+#![forbid(unsafe_code)]
 
 pub mod chunks;
 pub mod client;

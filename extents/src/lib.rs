@@ -24,6 +24,7 @@
 //! `back`, `n_ops`, `off`, `len` and `event_len` are LEB128 varints. `back` is the distance in
 //! sequence numbers from this event's first chunk to the first chunk of its arena's reset
 //! event (0: this event is the reset). Op 2 is kept for a tenant's shared blob and refused.
+#![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;

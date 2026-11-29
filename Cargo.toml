@@ -40,5 +40,14 @@ required-features = ["testkit"]
 name = "smoke"
 required-features = ["testkit"]
 
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [workspace]
 exclude = ["codec", "extents", "wire"]

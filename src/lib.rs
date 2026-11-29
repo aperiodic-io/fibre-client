@@ -16,6 +16,7 @@
 //!   over the above.
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
+#![forbid(unsafe_code)]
 
 pub mod agent;
 pub mod owned;
