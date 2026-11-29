@@ -664,6 +664,12 @@ pub enum Kind {
     /// A message of the control plane's log between two nodes (`consensus::Wire`), and its
     /// answer: only a peer sends one.
     Raft = 11,
+    /// A live feed of a set of streams (#273), JSON `SubscribeMany`: sent first to open it, then on
+    /// its req_id to change the set. Answered by a `ControlResp` frame (JSON `FeedChanged`) for
+    /// each change, in order with the feed's `Push` frames (one raw batch each, which names its
+    /// stream). A node of a version before it refuses the frame (an unknown kind), never
+    /// serves it as a feed of every stream.
+    SubscribeMany = 12,
 }
 
 impl Kind {
@@ -680,6 +686,7 @@ impl Kind {
             9 => Kind::Subscribe,
             10 => Kind::Push,
             11 => Kind::Raft,
+            12 => Kind::SubscribeMany,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -874,6 +881,31 @@ pub struct Subscribe {
     /// position after the last batch it received.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<WireCursor>,
+}
+
+/// A change of a feed of several streams' set (`Kind::SubscribeMany`): the first opens it.
+/// Removes are applied before adds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeMany {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+/// What a change of a feed's set did (`Kind::SubscribeMany`'s answers), in order with its
+/// pushes: each stream added is a member from its live start then, taken as the add is applied
+/// (`MultiFeed`'s `start_at_add`; a reader joins each writer log at the first batch of it that
+/// it sees, as a live feed of one stream does), each removed one sends nothing more after this
+/// answer, and each refused is not a member, with why.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedChanged {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
