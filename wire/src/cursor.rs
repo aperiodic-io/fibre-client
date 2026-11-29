@@ -1,4 +1,4 @@
-//! Reader cursor and time helpers shared by `precog-mesh` and `precog-client`.
+//! Reader cursor and time helpers shared by `precog-cluster` and `precog-client`.
 
 use crate::proto::{LogId, WireCursor};
 use std::collections::BTreeMap;

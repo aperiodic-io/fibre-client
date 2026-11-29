@@ -1,4 +1,4 @@
-//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `precog-mesh`
+//! Wire types of the control plane (`Command`, `Class`, `Scope`), shared by `precog-cluster`
 //! and `precog-client`.
 
 use crate::proto::{Member, Rules};

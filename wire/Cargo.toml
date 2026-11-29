@@ -1,6 +1,6 @@
 [package]
 name = "precog-wire"
-description = "Wire protocol, RPC framing, TLS transport, placement, chunking, extents reader and low-level client shared by precog-mesh and precog-client"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking, extents reader and low-level client shared by precog-cluster and precog-client"
 edition = "2024"
 license = "Apache-2.0"
 version = "0.1.0"
