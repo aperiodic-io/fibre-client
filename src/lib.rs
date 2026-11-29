@@ -17,10 +17,9 @@
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 #![forbid(unsafe_code)]
-// ponytail: the time is read directly here until this crate has its `clock` module (clippy.toml)
-#![expect(clippy::disallowed_methods)]
 
 pub mod agent;
+mod clock;
 pub mod owned;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -192,9 +191,7 @@ impl Client {
     /// A writer name is one producer at a time: once a node stores a batch of the newer, it
     /// takes none of an older producer's (spec/cursor/CursorBound.tla, Fence).
     pub fn producer(&self, stream: &str, writer: &str) -> Producer {
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+        let epoch = crate::clock::epoch_nanos();
         self.producer_at(stream, writer, epoch, 0)
     }
 
@@ -244,7 +241,7 @@ impl Client {
             resume: cursor.clone(),
             cursor,
             fold_at: FOLD_AT,
-            fold_after: std::time::Instant::now(),
+            fold_after: crate::clock::now(),
             node: self.preferred(stream),
             nodes: None,
             chunked: None,
@@ -394,9 +391,7 @@ impl Client {
     /// Takes the stream over as its owner (Enterprise; `owned`), at the clock's epoch in
     /// nanoseconds: above every owner before it, as a producer's epoch is.
     pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+        let epoch = crate::clock::epoch_nanos();
         owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
     }
 
@@ -1064,7 +1059,7 @@ impl Consumer {
     async fn poll_batches(&mut self, max_bytes: u32) -> Result<Option<Vec<Event>>> {
         // a cursor that names a log per writer start is folded before a node refuses it, and
         // one that was kept that long (a group's, a checkpoint's) before it is read from
-        let now = std::time::Instant::now();
+        let now = crate::clock::now();
         if self.cursor.len() >= self.fold_at && now >= self.fold_after {
             let answers = self.client.ends(&self.stream).await;
             if let Ok(a) = &answers {
@@ -1089,7 +1084,7 @@ impl Consumer {
         let body = Bytes::from(serde_json::to_vec(&req)?);
         let mc = self.client.mc.clone();
         // (until when they are good for: no later than that)
-        let now = std::time::Instant::now();
+        let now = crate::clock::now();
         let good = |n: &(Vec<usize>, std::time::Instant)| n.1.checked_duration_since(now).is_some();
         let nodes = match self.nodes.take().filter(good) {
             Some(nodes) => nodes,
@@ -1234,6 +1229,67 @@ mod props {
         assert_eq!(p.flying, [1, 3].into());
         assert!(p.acked((vec![1], Ok(()))).is_ok());
         assert_eq!(p.flying, [3].into());
+    }
+
+    /// Why: a takeover's epoch (`Client::own`) is the clock's when it is asked for, as a
+    /// producer's is: an owner taken over later is above every one before it, and nodes fence
+    /// the older off. A takeover that promised an older or a zero epoch would be refused by
+    /// every node, or fence off nothing.
+    #[tokio::test]
+    async fn a_takeover_promises_the_clock_s_epoch() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let promised = Arc::new(parking_lot::Mutex::new(vec![]));
+        let p = promised.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let p = p.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let json = |r: ControlResp| {
+                            let body = serde_json::to_vec(&r).unwrap();
+                            Frame::new(Kind::ControlResp, f.req_id, body.into())
+                        };
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Nodes { .. } => {
+                                    let m = Member {
+                                        id: 0,
+                                        domain: String::new(),
+                                        addr: String::new(),
+                                    };
+                                    json(ControlResp::Nodes { nodes: vec![m] })
+                                }
+                                Control::Promise { epoch, .. } => {
+                                    p.lock().push(epoch);
+                                    // (no copy: the takeover is refused, its promise is read)
+                                    json(ControlResp::Nodes { nodes: vec![] })
+                                }
+                                other => panic!("{other:?}"),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let before = crate::clock::epoch_nanos();
+        assert!(client.own("s").await.is_err());
+        let after = crate::clock::epoch_nanos();
+        let got = promised.lock().clone();
+        assert!(
+            !got.is_empty() && got.iter().all(|e| (before..=after).contains(e)),
+            "{got:?} not in {before}..={after}"
+        );
     }
 
     /// What a consumer in `mode` yields of what `p` buffered, read as one batch of its log.
@@ -1536,9 +1592,9 @@ mod props {
                 c.keys().map(|l| (l.clone(), (1, 1))).collect(),
                 BTreeMap::new(),
             );
-            let t = std::time::Instant::now();
+            let t = crate::clock::now();
             assert_eq!(gone(&c, &[all.clone(), all]).len() as u64, n);
-            t.elapsed()
+            crate::clock::now() - t
         };
         // the fastest of three: a pause of the machine is not the code's
         let fastest = |n| ask(n).min(ask(n)).min(ask(n));
@@ -1657,7 +1713,7 @@ mod props {
         #[test]
         fn a_fold_is_tried_again_near_and_over_the_cap(len in 0usize..10_000, folded: bool) {
             use crate::proto::MAX_CURSOR_LOGS;
-            let now = std::time::Instant::now();
+            let now = crate::clock::now();
             let (at, after) = next_fold(len, folded, now);
             prop_assert!(at < MAX_CURSOR_LOGS, "past the cap: {}", at);
             prop_assert!(at <= len + MAX_CURSOR_LOGS / 4, "{} logs from {} before a fold", at, len);

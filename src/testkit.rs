@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The node image the tests run by default: the precog commit this client's protocol is of.
 pub const IMAGE: &str = "ghcr.io/aperiodic-io/precog:sha-6e1d62ed572d305122574e8161f961b827bb7713";
@@ -142,10 +142,8 @@ fn free_port() -> Result<u16> {
 }
 
 fn unique() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{:x}{:x}", std::process::id(), t.as_nanos() & 0xff_ffff)
+    let t = crate::clock::epoch_nanos();
+    format!("{:x}{:x}", std::process::id(), t & 0xff_ffff)
 }
 
 impl Cluster {
@@ -242,9 +240,9 @@ impl Cluster {
     /// Waits until node `i` serves (`/health` 200), 60 s at most.
     pub fn wait(&self, i: usize) -> Result<()> {
         let at = self.metrics_at(i);
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = crate::clock::now() + Duration::from_secs(60);
         let mut last = String::new();
-        while Instant::now() < until {
+        while crate::clock::now() < until {
             match health(&at) {
                 Ok(true) => return Ok(()),
                 Ok(false) => last = "not serving yet".into(),
