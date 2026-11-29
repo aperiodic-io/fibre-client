@@ -1059,6 +1059,18 @@ pub enum Refused {
     Malformed,
 }
 
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Fenced(e) => write!(f, "fenced: an owner of epoch {e} took over"),
+            Refused::Deleted(e) => write!(f, "the stream is deleted below epoch {e}"),
+            Refused::Malformed => write!(f, "not a log of the owner's"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// A cursor within one stream: (writer, epoch, next sequence) per writer log. A sequence of
 /// `store::FOLDED` is a fold: that epoch and every lower one of the writer the cursor does not
 /// name are read to their end (`store::position`).

@@ -14,8 +14,11 @@
 //!   event as what it adds to what its writer log already holds ([`extents`]).
 //! - Agents ([`agent`]): mailboxes, request/reply, sessions and checkpoints, as conventions
 //!   over the above.
+//! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
+//!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 
 pub mod agent;
+pub mod owned;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -363,6 +366,15 @@ impl Client {
         };
         let (_, r) = self.control(self.preferred(stream), &c).await?;
         r.deleted().with_context(|| format!("unexpected {r:?}"))
+    }
+
+    /// Takes the stream over as its owner (Enterprise; `owned`), at the clock's epoch in
+    /// nanoseconds: above every owner before it, as a producer's epoch is.
+    pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
     }
 
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
