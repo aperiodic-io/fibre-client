@@ -313,3 +313,35 @@ func TestAForgetDropsExactlyWhatEveryRoundSaysRetentionTook(t *testing.T) {
 		}
 	}
 }
+
+// Why: a consumer's fold asks rounds of Ends (rounds) one after the other while the last still
+// finds a log gone, up to one more than nodes, and no more: fewer and it forgets nothing, for
+// ever and it never reads. A round a node does not answer forgets nothing.
+func TestRoundsAreAskedWhileALogIsGoneUpToOneMoreThanNodes(t *testing.T) {
+	node := func(tr, e uint64) ends {
+		return ends{logs: map[Log][2]uint64{lg(1, 1): {tr, e}}, fences: map[string]uint64{}}
+	}
+	c := Cursor{lg(1, 1): 1}
+	asked := 0
+	ask := func(r []ends, err error) func() ([]ends, error) {
+		return func() ([]ends, error) { asked++; return r, err }
+	}
+	for _, tc := range []struct {
+		first  []ends
+		answer []ends
+		err    error
+		asked  int
+		rounds int
+	}{
+		{[]ends{node(1, 1), node(1, 1)}, []ends{node(1, 1), node(1, 1)}, nil, 2, 3},
+		{[]ends{node(0, 1), node(1, 1)}, []ends{node(1, 1), node(1, 1)}, nil, 0, 1},
+		{[]ends{node(1, 1)}, []ends{node(0, 1)}, nil, 1, 2},
+		{[]ends{node(1, 1)}, nil, errors.New("down"), 1, 0},
+	} {
+		asked = 0
+		got := rounds(c, tc.first, ask(tc.answer, tc.err))
+		if asked != tc.asked || len(got) != tc.rounds {
+			t.Fatalf("%v then %v: asked %d, %d rounds", tc.first, tc.answer, asked, len(got))
+		}
+	}
+}

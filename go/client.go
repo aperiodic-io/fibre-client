@@ -872,23 +872,31 @@ func (c *Consumer) fold(ctx context.Context) error {
 		return err
 	}
 	fold(c.cursor, answers)
-	rounds := [][]ends{answers}
-	left := gone(c.cursor, answers)
-	for len(left) > 0 && len(rounds) <= len(answers) {
-		r, err := c.cl.ends(ctx, c.stream)
+	rounds := rounds(c.cursor, answers, func() ([]ends, error) { return c.cl.ends(ctx, c.stream) })
+	forget(c.cursor, rounds)
+	return nil
+}
+
+// rounds is the rounds of Ends a forget of `cursor` goes by (crates/client's Client::rounds):
+// `first`, then more asked of `ask`, one after the other, while they still say something of it
+// is gone, up to one more than nodes. None if a round is not answered: nothing is forgotten.
+func rounds(cursor Cursor, first []ends, ask func() ([]ends, error)) [][]ends {
+	out := [][]ends{first}
+	left := gone(cursor, first)
+	for len(left) > 0 && len(out) <= len(first) {
+		r, err := ask()
 		if err != nil {
-			break
+			return nil
 		}
-		g := gone(c.cursor, r)
+		g := gone(cursor, r)
 		for l := range left {
 			if !g[l] {
 				delete(left, l)
 			}
 		}
-		rounds = append(rounds, r)
+		out = append(out, r)
 	}
-	forget(c.cursor, rounds)
-	return nil
+	return out
 }
 
 // gone is the logs `cursor` names above their writer's mark that retention took all of on

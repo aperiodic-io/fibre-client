@@ -1357,6 +1357,125 @@ mod props {
         assert_eq!(c, Cursor::from([(log(1, 1), 0), (log(1, 3), FOLDED)]));
     }
 
+    /// A node over TCP for one stream it alone holds: `gone` writer logs (`pod-<n>`, epoch 1)
+    /// retention took to 1, and one batch of `pod-new` holding "after". What it counts: the
+    /// rounds of `Control::Ends` asked, and the cursors reads came with.
+    async fn fake_node(
+        gone: usize,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<parking_lot::Mutex<Vec<proto::WireCursor>>>,
+    ) {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::new(parking_lot::Mutex::new(vec![]));
+        let (e, r) = (ends.clone(), reads.clone());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (e, r) = (e.clone(), r.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let resp =
+                            |body: Vec<u8>| Frame::new(Kind::ControlResp, f.req_id, body.into());
+                        let json = |r: ControlResp| resp(serde_json::to_vec(&r).unwrap());
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Nodes { .. } => {
+                                    let m = Member {
+                                        id: 0,
+                                        domain: String::new(),
+                                        addr: String::new(),
+                                    };
+                                    json(ControlResp::Nodes { nodes: vec![m] })
+                                }
+                                Control::Ends { .. } => {
+                                    e.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let ends =
+                                        (0..gone).map(|i| (format!("pod-{i}"), 1, 1, 1)).collect();
+                                    json(ControlResp::Ends {
+                                        ends,
+                                        newest: vec![],
+                                    })
+                                }
+                                Control::ReadCursor { cursor, .. } => {
+                                    let first = r.lock().is_empty();
+                                    r.lock().push(cursor);
+                                    let mut body = vec![];
+                                    if first {
+                                        let log = LogId {
+                                            stream: "s".into(),
+                                            writer: "pod-new".into(),
+                                            epoch: 1,
+                                        };
+                                        let b = Batch::encode_keyed(&log, 0, &[(0, b"", b"after")])
+                                            .unwrap();
+                                        body.extend((b.len() as u32).to_le_bytes());
+                                        body.extend_from_slice(&b);
+                                    }
+                                    Frame::new(Kind::Batches, f.req_id, body.into())
+                                }
+                                other => panic!("{other:?}"),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, ends, reads)
+    }
+
+    /// Why: `poll` forgets what retention took before it reads (`poll_batches`): a round of
+    /// `Ends` per node and one more (`Client::rounds`), and no more, then the read, with a
+    /// cursor that names none of it, and its events. A reader that forgot nothing was stuck
+    /// at the cap (precog#234); one that asked rounds for ever never read.
+    #[tokio::test]
+    async fn a_poll_forgets_what_retention_took_by_a_round_per_node_and_one_then_reads() {
+        let n = FOLD_AT;
+        let (addr, ends, reads) = fake_node(n).await;
+        let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        let named: Cursor = (0..n)
+            .map(|i| {
+                (
+                    LogId {
+                        stream: "s".into(),
+                        writer: format!("pod-{i}"),
+                        epoch: 1,
+                    },
+                    1,
+                )
+            })
+            .collect();
+        let mut c = client.consumer_at("s", named);
+        let poll = tokio::time::timeout(std::time::Duration::from_secs(20), c.poll(1 << 20));
+        let evs = poll.await.expect("a poll that ends").unwrap();
+        assert_eq!(
+            evs.iter().map(|e| &e.payload[..]).collect::<Vec<_>>(),
+            [b"after"]
+        );
+        assert_eq!(
+            ends.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "rounds of one node"
+        );
+        let first = reads.lock()[0].clone();
+        assert!(first.is_empty(), "the read named {} logs", first.len());
+        assert_eq!(
+            c.cursor().keys().map(|l| &l.writer[..]).collect::<Vec<_>>(),
+            ["pod-new"]
+        );
+    }
+
     /// Why: a writer that never comes back (a pod renamed on every rollout) is never fenced,
     /// so its log stayed named for good and the cursor passed the cap (precog#234). Once
     /// retention took all of it on every node, by a round of answers per node and one more in
