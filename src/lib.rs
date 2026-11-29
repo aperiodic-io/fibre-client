@@ -356,6 +356,26 @@ impl Client {
         Ok(out)
     }
 
+    /// The rounds of `ends` a `forget` of `cursor` goes by: `first`, then more, one after the
+    /// other, while they still say something of it is gone, up to one more than nodes. None if
+    /// a node does not answer one: then nothing is forgotten.
+    async fn rounds(
+        &self,
+        stream: &str,
+        cursor: &Cursor,
+        first: &[Ends],
+    ) -> Option<Vec<Vec<Ends>>> {
+        let mut out = vec![first.to_vec()];
+        let mut left = gone(cursor, first);
+        while !left.is_empty() && out.len() <= first.len() {
+            let r = self.ends(stream).await.ok()?;
+            let g = gone(cursor, &r);
+            left.retain(|l| g.contains(l));
+            out.push(r);
+        }
+        Some(out)
+    }
+
     /// Deletes the stream: every writer log of it there is, on every node, for good. Returns
     /// the epoch it is deleted below (0: there was nothing of it to delete). A producer created
     /// after this (its epoch is the clock, above any before it) writes a new stream of the
@@ -423,6 +443,8 @@ impl Client {
             && let Ok(answers) = self.ends(stream).await
         {
             fold(cursor.to_mut(), stream, &answers);
+            let rounds = self.rounds(stream, &cursor, &answers).await;
+            forget(cursor.to_mut(), &rounds.unwrap_or_default());
         }
         let n = self.mc.node_count();
         let first = self.preferred(stream);
@@ -906,6 +928,47 @@ fn fold(cursor: &mut Cursor, stream: &str, answers: &[Ends]) {
     }
 }
 
+/// The logs `cursor` names above their writer's mark that retention took all of on every
+/// node, up to its end (spec/cursor/CursorBound.tla, Forget: ForgetAll, ForgetTaken). A node
+/// that does not know one holds nothing of it; no answer says nothing is gone.
+fn gone(cursor: &Cursor, answers: &[Ends]) -> std::collections::BTreeSet<LogId> {
+    // (it, or a later epoch of its writer, at the mark: the fold's)
+    let marked = |l: &LogId| {
+        let mut later = cursor.range(l..).take_while(|x| x.0.writer == l.writer);
+        later.any(|x| *x.1 == FOLDED)
+    };
+    let took = |l: &LogId, a: &Ends| a.0.get(l).is_none_or(|&(trim, end)| trim >= end);
+    (cursor.keys())
+        .filter(|l| !answers.is_empty() && !marked(l))
+        .filter(|l| answers.iter().all(|a| took(l, a)))
+        .cloned()
+        .collect()
+}
+
+/// Drops from `cursor` the logs of writers that are not fenced (a writer that never comes
+/// back, precog#234) that every one of `rounds`, asked one after the other with no read
+/// between (AskThenRead), says are `gone`, if there are more rounds than nodes (Rounds: a
+/// node takes a batch once, but after it starts with nothing, so a copy can hide from a round
+/// by hopping to a node already asked at most once a node, and once more for a wipe).
+/// Unnamed, a log is read from each node's trim on.
+fn forget(cursor: &mut Cursor, rounds: &[Vec<Ends>]) {
+    // (rounds of one set of nodes: the model's; one that moved meanwhile forgets nothing)
+    let Some(first) = rounds.first().filter(|f| rounds.len() > f.len()) else {
+        return;
+    };
+    if rounds.iter().any(|r| r.len() != first.len()) {
+        return;
+    }
+    let mut left = gone(cursor, first);
+    for r in &rounds[1..] {
+        let g = gone(cursor, r);
+        left.retain(|l| g.contains(l));
+    }
+    for l in left {
+        cursor.remove(&l);
+    }
+}
+
 /// A reader of one stream.
 pub struct Consumer {
     client: Client,
@@ -997,6 +1060,12 @@ impl Consumer {
             if let Ok(a) = &answers {
                 fold(&mut self.cursor, &self.stream, a);
                 fold(&mut self.resume, &self.stream, a);
+                // (more rounds only for what the first says retention took; `resume` stands at
+                // or behind the cursor, so it has nothing gone the cursor has not)
+                let rounds =
+                    (self.client.rounds(&self.stream, &self.cursor, a).await).unwrap_or_default();
+                forget(&mut self.cursor, &rounds);
+                forget(&mut self.resume, &rounds);
             }
             // (ponytail: a node down holds the fold up, and a cursor over the cap its reads)
             let len = self.cursor.len();
@@ -1286,6 +1355,84 @@ mod props {
         let node: Ends = ([(log(1, 1), (0, 1))].into(), [("w1".to_string(), 4)].into());
         fold(&mut c, "s", &[node]);
         assert_eq!(c, Cursor::from([(log(1, 1), 0), (log(1, 3), FOLDED)]));
+    }
+
+    /// Why: a writer that never comes back (a pod renamed on every rollout) is never fenced,
+    /// so its log stayed named for good and the cursor passed the cap (precog#234). Once
+    /// retention took all of it on every node, by a round of answers per node and one more in
+    /// a row (spec/cursor/CursorBound.tla, Forget), it is dropped; a node that never held it
+    /// (a node down while the writer wrote) holds nothing of it, and is no reason to keep it.
+    /// On one node's word, or fewer rounds, or a batch still held, it is not.
+    #[test]
+    fn a_log_retention_took_everywhere_is_forgotten_by_a_round_per_node_and_one() {
+        let node =
+            |t, e| -> Ends { ([(log(1, 1), (t, e))].into(), [("w1".to_string(), 1)].into()) };
+        let none: Ends = Default::default();
+        let c: Cursor = [(log(1, 1), 3)].into();
+        let round = vec![node(3, 3), none.clone()];
+        let mut f = c.clone();
+        forget(&mut f, &[round.clone(), round.clone(), round.clone()]);
+        assert!(f.is_empty(), "{f:?}");
+        // no node's answer says nothing is gone
+        assert!(gone(&c, &[]).is_empty());
+        for rounds in [
+            vec![round.clone(), round.clone()],
+            vec![round.clone(), vec![node(3, 3), node(2, 3)], round.clone()],
+            vec![round.clone(), round.clone(), vec![node(3, 3)]],
+        ] {
+            let mut f = c.clone();
+            forget(&mut f, &rounds);
+            assert_eq!(f, c, "{rounds:?}");
+        }
+        // under the writer's mark the fold has it, not this
+        let marked: Cursor = [(log(1, 1), 3), (log(1, 2), FOLDED)].into();
+        let mut f = marked.clone();
+        forget(&mut f, &[vec![node(3, 3)], vec![node(3, 3)]]);
+        assert_eq!(f, marked);
+    }
+
+    proptest! {
+        /// Why: an unnamed log is read from each node's trim on, so a forget must drop only a
+        /// log, above its writer's mark, that every round says every node trimmed to its end
+        /// (ForgetAll, ForgetTaken), by more rounds than nodes (Rounds), change nothing else,
+        /// and drop every such log.
+        #[test]
+        fn a_forget_drops_exactly_what_every_round_says_retention_took(
+            named in prop::collection::btree_map((0u8..2, 1u64..5), prop_oneof![0u64..4, Just(FOLDED)], 0..8),
+            nodes in 1usize..4,
+            rounds in prop::collection::vec(
+                prop::collection::vec(
+                    prop::collection::btree_map((0u8..2, 1u64..5), (0u64..5, 0u64..5), 0..8),
+                    3,
+                ),
+                0..6,
+            ),
+        ) {
+            let old: Cursor = named.iter().map(|(&(w, e), &s)| (log(w, e), s)).collect();
+            let rounds: Vec<Vec<Ends>> = (rounds.iter())
+                .map(|r| {
+                    (r[..nodes].iter())
+                        .map(|m| (m.iter().map(|(&(w, e), &(t, s))| (log(w, e), (t.min(s), s))).collect(), BTreeMap::new()))
+                        .collect()
+                })
+                .collect();
+            let mut new = old.clone();
+            forget(&mut new, &rounds);
+            let mark = |w: &str| old.iter().filter(|x| x.0.writer == w && *x.1 == FOLDED).map(|x| x.0.epoch).max();
+            let took = |a: &[Ends], l: &LogId| a.iter().all(|n| n.0.get(l).is_none_or(|&(t, e)| t >= e));
+            for (l, &at) in &old {
+                let want = at != FOLDED
+                    && mark(&l.writer).is_none_or(|m| l.epoch > m)
+                    && rounds.len() > nodes
+                    && rounds.iter().all(|r| r.len() == nodes)
+                    && rounds.iter().all(|r| took(r, l));
+                prop_assert_eq!(!new.contains_key(l), want, "{:?} at {}", l, at);
+                if !want {
+                    prop_assert_eq!(new.get(l), Some(&at));
+                }
+            }
+            prop_assert!(new.keys().all(|l| old.contains_key(l)));
+        }
     }
 
     proptest! {

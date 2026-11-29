@@ -208,3 +208,108 @@ func leU64(b []byte) uint64 {
 	}
 	return x
 }
+
+// (crates/client's forget tests, ported)
+
+// Why: a writer that never comes back is never fenced, so its log stayed named for good and
+// the cursor passed the cap (precog#234). Once retention took all of it on every node, by a
+// round of answers per node and one more in a row (spec/cursor/CursorBound.tla, Forget), it
+// is dropped; a node that never held it holds nothing of it. On one node's word, or fewer
+// rounds, or a batch still held, it is not.
+func TestALogRetentionTookEverywhereIsForgottenByARoundPerNodeAndOne(t *testing.T) {
+	node := func(tr, e uint64) ends {
+		return ends{logs: map[Log][2]uint64{lg(1, 1): {tr, e}}, fences: map[string]uint64{"w1": 1}}
+	}
+	none := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
+	c := func() Cursor { return Cursor{lg(1, 1): 3} }
+	round := []ends{node(3, 3), none}
+	f := c()
+	forget(f, [][]ends{round, round, round})
+	if len(f) != 0 {
+		t.Fatalf("%v", f)
+	}
+	// no node's answer says nothing is gone
+	if g := gone(c(), nil); len(g) != 0 {
+		t.Fatalf("%v", g)
+	}
+	for _, r := range [][][]ends{
+		{round, round},
+		{round, {node(3, 3), node(2, 3)}, round},
+		{round, round, {node(3, 3)}},
+	} {
+		f := c()
+		if forget(f, r); !reflect.DeepEqual(f, c()) {
+			t.Fatalf("%v: %v", r, f)
+		}
+	}
+	// under the writer's mark the fold has it, not this
+	marked := Cursor{lg(1, 1): 3, lg(1, 2): folded}
+	f = Cursor{lg(1, 1): 3, lg(1, 2): folded}
+	if forget(f, [][]ends{{node(3, 3)}, {node(3, 3)}}); !reflect.DeepEqual(f, marked) {
+		t.Fatalf("%v", f)
+	}
+}
+
+// Why: an unnamed log is read from each node's trim on, so a forget must drop only a log,
+// above its writer's mark, that every round says every node trimmed to its end, by more rounds
+// than nodes, change nothing else, and drop every such log.
+func TestAForgetDropsExactlyWhatEveryRoundSaysRetentionTook(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for range 20000 {
+		old := Cursor{}
+		for range rng.Intn(8) {
+			s := uint64(rng.Intn(4))
+			if rng.Intn(5) == 0 {
+				s = folded
+			}
+			old[lg(rng.Intn(2), uint64(1+rng.Intn(4)))] = s
+		}
+		nodes := 1 + rng.Intn(3)
+		var rounds [][]ends
+		for range rng.Intn(6) {
+			var r []ends
+			for range nodes {
+				a := ends{logs: map[Log][2]uint64{}, fences: map[string]uint64{}}
+				for range rng.Intn(8) {
+					tr, s := uint64(rng.Intn(5)), uint64(rng.Intn(5))
+					a.logs[lg(rng.Intn(2), uint64(1+rng.Intn(4)))] = [2]uint64{min(tr, s), s}
+				}
+				r = append(r, a)
+			}
+			rounds = append(rounds, r)
+		}
+		new := Cursor{}
+		for l, s := range old {
+			new[l] = s
+		}
+		forget(new, rounds)
+		took := func(r []ends, l Log) bool {
+			for _, a := range r {
+				if te, ok := a.logs[l]; ok && te[0] < te[1] {
+					return false
+				}
+			}
+			return true
+		}
+		for l, at := range old {
+			above := true
+			for m, s := range old {
+				if m.Writer == l.Writer && s == folded && m.Epoch >= l.Epoch {
+					above = false
+				}
+			}
+			want := at != folded && above && len(rounds) > nodes
+			for _, r := range rounds {
+				want = want && took(r, l)
+			}
+			if s, ok := new[l]; ok == want || (ok && s != at) {
+				t.Fatalf("%v at %d: %v, want dropped %v (%v)", l, at, new, want, rounds)
+			}
+		}
+		for l := range new {
+			if _, ok := old[l]; !ok {
+				t.Fatalf("%v named anew", l)
+			}
+		}
+	}
+}

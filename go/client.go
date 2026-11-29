@@ -863,13 +863,89 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 }
 
 // fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing
-// folded, if one of them does not answer.
+// folded, if one of them does not answer. If retention took a log it names (gone), it asks
+// again, one round after the other with no read between, and forgets what every round says
+// (forget).
 func (c *Consumer) fold(ctx context.Context) error {
 	answers, err := c.cl.ends(ctx, c.stream)
-	if err == nil {
-		fold(c.cursor, answers)
+	if err != nil {
+		return err
 	}
-	return err
+	fold(c.cursor, answers)
+	rounds := [][]ends{answers}
+	left := gone(c.cursor, answers)
+	for len(left) > 0 && len(rounds) <= len(answers) {
+		r, err := c.cl.ends(ctx, c.stream)
+		if err != nil {
+			break
+		}
+		g := gone(c.cursor, r)
+		for l := range left {
+			if !g[l] {
+				delete(left, l)
+			}
+		}
+		rounds = append(rounds, r)
+	}
+	forget(c.cursor, rounds)
+	return nil
+}
+
+// gone is the logs `cursor` names above their writer's mark that retention took all of on
+// every node, up to its end (crates/client's gone; spec/cursor/CursorBound.tla, Forget). A
+// node that does not know one holds nothing of it; no answer says nothing is gone.
+func gone(cursor Cursor, answers []ends) map[Log]bool {
+	out := map[Log]bool{}
+	if len(answers) == 0 {
+		return out
+	}
+	for l, at := range cursor {
+		if at == folded {
+			continue
+		}
+		took := true
+		for m, s := range cursor {
+			if m.Writer == l.Writer && s == folded && m.Epoch > l.Epoch {
+				took = false
+			}
+		}
+		for _, a := range answers {
+			if te, ok := a.logs[l]; ok && te[0] < te[1] {
+				took = false
+			}
+		}
+		if took {
+			out[l] = true
+		}
+	}
+	return out
+}
+
+// forget drops from `cursor` the logs of writers that are not fenced (a writer that never
+// comes back, precog#234) that every one of `rounds`, asked one after the other with no read
+// between, says are gone, if there are more rounds than nodes: a node takes a batch once, but
+// after it starts with nothing, so a copy can hide from a round by hopping to a node already
+// asked at most once a node, and once more for a wipe. Rounds of one set of nodes only.
+// Unnamed, a log is read from each node's trim on.
+func forget(cursor Cursor, rounds [][]ends) {
+	if len(rounds) == 0 || len(rounds) <= len(rounds[0]) {
+		return
+	}
+	left := gone(cursor, rounds[0])
+	for _, r := range rounds[1:] {
+		if len(r) != len(rounds[0]) {
+			return
+		}
+		g := gone(cursor, r)
+		for l := range left {
+			if !g[l] {
+				delete(left, l)
+			}
+		}
+	}
+	for l := range left {
+		delete(cursor, l)
+	}
 }
 
 func (c *Consumer) take(body []byte) ([]Event, int, error) {
