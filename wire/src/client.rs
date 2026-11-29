@@ -10,7 +10,6 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
 
 /// The node a request that starts at node `start` of `n` asks `i`-th: `start`, then each
 /// other node once.
@@ -254,7 +253,7 @@ impl MeshClient {
     /// was sent the batch and did not answer, a later rejection is an outcome unknown.
     pub async fn append(&self, preferred: usize, batch: &Bytes, copies: u8) -> Result<Receipt> {
         let body = encode_append(copies, batch);
-        let start = Instant::now();
+        let start = crate::clock::now();
         let mut node = preferred % self.node_count();
         let mut attempts = 0;
         let mut last_err = String::new();
@@ -291,7 +290,7 @@ impl MeshClient {
                 Some(Ok(ack)) => (last_err, unknown) = (format!("{ack:?}"), true),
                 Some(Err(e)) => (last_err, unknown) = (e.to_string(), true),
             }
-            if start.elapsed() > self.append_deadline {
+            if crate::clock::now() - start > self.append_deadline {
                 bail!("append outcome unknown after {attempts} attempts: {last_err}");
             }
             node = (node + 1) % self.node_count();
@@ -592,6 +591,37 @@ mod props {
         };
         let evs: Vec<(u64, &[u8])> = (0..n).map(|_| (1, &b"x"[..])).collect();
         Batch::parse(Batch::encode(&log, first, &evs).unwrap()).unwrap()
+    }
+
+    /// Why: an append whose nodes cannot be reached is retried until `append_deadline`, and
+    /// then said to be of unknown outcome: not given up at the first try, nor retried for
+    /// good.
+    #[test]
+    fn an_append_no_node_takes_is_retried_until_its_deadline_and_no_longer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // (a port nothing listens on: refused at once)
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("tcp://127.0.0.1:{port}").parse().unwrap();
+        let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
+        Arc::get_mut(&mut client).unwrap().append_deadline = Duration::from_millis(300);
+        let b = batch(0, 0, 1).bytes;
+        let start = crate::clock::now();
+        let r = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), client.append(0, &b, 1)).await
+        });
+        let took = crate::clock::now() - start;
+        let e = r
+            .expect("given up within 10 s")
+            .expect_err("no node took it");
+        assert!(e.to_string().contains("outcome unknown"), "{e}");
+        assert!(
+            took >= Duration::from_millis(300),
+            "retried until its deadline: {took:?}"
+        );
     }
 
     fn delivered(s: &mut Subscription) -> Vec<(String, u64, u64)> {

@@ -1,6 +1,9 @@
 //! The SDK against real nodes: clusters of the published node image (`testkit`), 3 to 5 nodes,
 //! some started late. Ported from precog's `crates/client/tests/sdk.rs`, the same tests, the
 //! nodes in containers instead of in the test's process.
+
+// (it runs on the real clock: the seam is the crate's own code)
+#![allow(clippy::disallowed_methods)]
 use precog_client::testkit::{Cluster, Options};
 use precog_client::{Client, Event, Start};
 use serde_json::json;

@@ -49,7 +49,18 @@ pub fn cursor_from_wire(w: WireCursor, stream: &str) -> Cursor {
 }
 
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    crate::clock::system_now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Why: a reader's position and an event's age are counted from it; a clock that read the
+    /// epoch would make every event look decades old.
+    #[test]
+    fn now_is_the_wall_clock_in_milliseconds() {
+        let now = super::now_ms();
+        assert!(now > 1_577_836_800_000, "after 2020: {now}");
+    }
 }

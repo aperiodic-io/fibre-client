@@ -5,6 +5,9 @@
 //!   transit <trace in> <trace out>
 //!
 //! A trace is `[u32 session][u32 len][body]`, little endian (bench/session/extents.sh).
+
+// (it runs on the real clock: the seam is the crate's own code)
+#![allow(clippy::disallowed_methods)]
 use precog_client::extents::{Encoder, Extents};
 use std::collections::HashMap;
 use std::io::Write;

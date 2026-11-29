@@ -5,6 +5,9 @@
 //! (records/s over all producers) for latency at a fixed rate; without it, it saturates.
 //!
 //!   loadgen --nodes tcp://a:7000,tcp://b:7000,tcp://c:7000 [--rate 100000] [--dup-rate 0.2]
+
+// (it runs on the real clock: the seam is the crate's own code)
+#![allow(clippy::disallowed_methods)]
 use precog_client::dedup_key;
 use precog_client::mesh::MeshClient;
 use precog_client::proto::{Batch, Control, ControlResp, LogId};

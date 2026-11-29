@@ -8,6 +8,9 @@
 //!
 //! `--trace`: `[u32 session][u32 len][body]`, little endian (bench/session/extents.sh makes
 //! them). `--pids`: the nodes' processes, for their CPU time. One JSON line.
+
+// (it runs on the real clock: the seam is the crate's own code)
+#![allow(clippy::disallowed_methods)]
 use precog_client::Client;
 use precog_client::extents::Extents;
 use precog_client::mesh::MeshClient;

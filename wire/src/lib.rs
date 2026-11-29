@@ -4,6 +4,7 @@
 
 pub mod chunks;
 pub mod client;
+mod clock;
 pub mod control;
 pub mod cursor;
 pub mod extents;

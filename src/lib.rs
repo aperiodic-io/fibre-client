@@ -17,6 +17,8 @@
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 #![forbid(unsafe_code)]
+// ponytail: the time is read directly here until this crate has its `clock` module (clippy.toml)
+#![expect(clippy::disallowed_methods)]
 
 pub mod agent;
 pub mod owned;
