@@ -81,6 +81,50 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
     }
 }
 
+/// How long a frame's body may take to arrive once it has room (`read_frame_admitted`), past
+/// a microsecond for every 4 bytes of it.
+pub const BODY_WAIT: Duration = Duration::from_secs(30);
+
+/// `read_frame`, the frame's bytes admitted to `meter` before its body is read, with the
+/// permit that holds them: a sender's frames take room in the shared budget before they take
+/// memory, so the connections that send bodies hold no more than the budget between them
+/// (precog#206; what a connection's buffer reads ahead of a frame's length is at most a
+/// read's 64 KiB). The body must arrive within `deadline(BODY_WAIT, len)` of its admission:
+/// room admitted is not held by a sender that trickles. `Ok(None)` on clean EOF at a frame
+/// boundary.
+pub async fn read_frame_admitted<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut BytesMut,
+    meter: &Meter,
+) -> Result<Option<(Frame, Option<OwnedSemaphorePermit>)>> {
+    while buf.len() < 4 {
+        buf.reserve(64 * 1024);
+        if r.read_buf(buf).await? == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            bail!("connection closed mid-frame");
+        }
+    }
+    let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    ensure!(frame_len_ok(len, MAX_FRAME_BYTES), "bad frame length {len}");
+    // a body past what a read takes ahead holds half the budget's room too, while it is on its
+    // way: senders that stall hold half at most, and the rest is the small requests'
+    let unread = match len > 64 * 1024 {
+        true => {
+            let half = (4 + len).min((meter.limit / 2).max(1) as usize) as u32;
+            Some(meter.unread.clone().acquire_many_owned(half).await.ok())
+        }
+        false => None,
+    };
+    let room = meter.admit(4 + len).await;
+    let read = tokio::time::timeout(deadline(BODY_WAIT, len), read_frame(r, buf)).await;
+    drop(unread);
+    let f =
+        read.map_err(|_| anyhow::anyhow!("a frame's body of {len} bytes came too slowly"))??;
+    Ok(f.map(|f| (f, room)))
+}
+
 /// A budget of bytes held in memory for others (requests being served, answers queued for a
 /// socket): `admit` waits until its bytes fit, so whoever sends them is held back instead of the
 /// node growing. More bytes than the whole budget cost all of it: they pass alone.
@@ -88,6 +132,10 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
 pub struct Meter {
     room: Arc<Semaphore>,
     limit: u32,
+    /// Half the budget: what frames whose bodies are still on their way may hold between
+    /// them (`read_frame_admitted`), so that senders that stall hold at most half and a small
+    /// request (a status, a read) always finds room in the rest.
+    unread: Arc<Semaphore>,
 }
 
 impl Meter {
@@ -97,6 +145,7 @@ impl Meter {
         Meter {
             room: Arc::new(Semaphore::new(limit as usize)),
             limit,
+            unread: Arc::new(Semaphore::new((limit / 2).max(1) as usize)),
         }
     }
 
@@ -531,6 +580,131 @@ mod props {
             b.drain(..n);
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// Why: the shared budget (`Meter`) is what bounds the memory a node gives to requests
+    /// across its connections. A frame's body was read into its connection's buffer before
+    /// it asked the budget for room, so a sender's connections each held a frame's bytes the
+    /// budget did not count (precog#206). A frame now waits for room before a byte of its
+    /// body is reserved: with the budget held, its connection's buffer stays at a read's
+    /// size; with room, the frame comes whole with the permit that holds it.
+    #[tokio::test]
+    async fn model_admitted_a_frame_waits_for_room_before_its_body_is_reserved() {
+        let len = 1 << 20;
+        let frame = |id| {
+            let mut out = BytesMut::new();
+            Frame::new(Kind::Append, id, bytes::Bytes::from(vec![7u8; len - 9]))
+                .encode_into(&mut out);
+            out.to_vec()
+        };
+        let meter = Meter::new(len + 4);
+        let held = meter.admit(len + 4).await.unwrap();
+        let (mut tx, mut rx) = tokio::io::duplex(64 << 10);
+        let sent = frame(1);
+        tokio::spawn(async move {
+            let _ = tx.write_all(&sent).await;
+            std::future::pending::<()>().await;
+        });
+        let mut buf = BytesMut::new();
+        let wait = Duration::from_millis(200);
+        let read = tokio::time::timeout(wait, read_frame_admitted(&mut rx, &mut buf, &meter));
+        assert!(read.await.is_err(), "waits for room");
+        assert!(
+            buf.capacity() <= 128 << 10,
+            "{} bytes before room",
+            buf.capacity()
+        );
+        drop(held);
+        let (f, room) = read_frame_admitted(&mut rx, &mut buf, &meter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((f.req_id, f.body.len()), (1, len - 9));
+        assert!(
+            meter.room.available_permits() == 0 && room.is_some(),
+            "held by the permit"
+        );
+        drop(room);
+        assert_eq!(meter.room.available_permits(), len + 4);
+        // a clean end between frames, and one inside a frame's length
+        let mut none = Chunks(vec![], vec![], 0);
+        assert!(
+            read_frame_admitted(&mut none, &mut buf, &meter)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut cut = Chunks(vec![1, 2], vec![], 0);
+        assert!(
+            read_frame_admitted(&mut cut, &mut BytesMut::new(), &meter)
+                .await
+                .is_err()
+        );
+        let mut bad = Chunks(vec![2, 0, 0, 0], vec![], 0);
+        let e = read_frame_admitted(&mut bad, &mut BytesMut::new(), &meter).await;
+        assert!(e.unwrap_err().to_string().contains("bad frame length"));
+    }
+
+    /// Why: senders that stall inside their bodies held the whole budget until their
+    /// deadline, and a small request behind them (a status, a read) waited as long: the node
+    /// did not answer (precog#206's scenario). Bodies on their way hold half the budget at
+    /// most; a small frame finds room in the rest.
+    #[tokio::test]
+    async fn model_admitted_stalled_bodies_leave_half_the_budget_to_small_frames() {
+        let len = 1 << 20;
+        let meter = Meter::new(2 * (len + 4));
+        let mut stalled = vec![];
+        for _ in 0..3 {
+            let (mut tx, rx) = tokio::io::duplex(64 << 10);
+            let m = meter.clone();
+            tokio::spawn(async move {
+                let _ = tx.write_all(&(len as u32).to_le_bytes()).await;
+                std::future::pending::<()>().await;
+            });
+            stalled.push(tokio::spawn(async move {
+                let mut rx = rx;
+                read_frame_admitted(&mut rx, &mut BytesMut::new(), &m).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            meter.held() <= len + 4,
+            "{} held by stalled bodies",
+            meter.held()
+        );
+        let mut small = BytesMut::new();
+        Frame::new(Kind::Control, 9, bytes::Bytes::from_static(b"{}")).encode_into(&mut small);
+        let mut r = Chunks(small.to_vec(), vec![], 0);
+        let wait = Duration::from_secs(2);
+        let mut buf = BytesMut::new();
+        let got = tokio::time::timeout(wait, read_frame_admitted(&mut r, &mut buf, &meter));
+        let (f, _room) = got.await.expect("room for a small frame").unwrap().unwrap();
+        assert_eq!(f.req_id, 9);
+        stalled.iter().for_each(|t| t.abort());
+    }
+
+    /// Why: room admitted for a frame is room no other sender has. A sender that states a
+    /// length and trickles the body would hold it for as long as it liked: the body must come
+    /// within `deadline(BODY_WAIT, len)`, or the read fails and the room is free again.
+    #[tokio::test(start_paused = true)]
+    async fn model_admitted_a_body_that_trickles_past_its_deadline_frees_its_room() {
+        let len = 1 << 20;
+        let meter = Meter::new(len + 4);
+        let (mut tx, mut rx) = tokio::io::duplex(64 << 10);
+        tokio::spawn(async move {
+            let _ = tx.write_all(&(len as u32).to_le_bytes()).await;
+            let _ = tx.write_all(&[3u8; 100]).await;
+            std::future::pending::<()>().await;
+        });
+        let started = crate::clock::now();
+        let e = read_frame_admitted(&mut rx, &mut BytesMut::new(), &meter).await;
+        assert!(e.unwrap_err().to_string().contains("too slowly"));
+        assert!(crate::clock::now() - started >= deadline(BODY_WAIT, len));
+        assert_eq!(
+            meter.room.available_permits(),
+            len + 4,
+            "its room is free again"
+        );
     }
 
     /// Why: a read is a system call. A reader that asked for less than 64 KiB when it knew
