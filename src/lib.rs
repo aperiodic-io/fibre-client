@@ -1089,9 +1089,16 @@ impl Consumer {
                 forget(&mut self.cursor, &rounds);
                 forget(&mut self.resume, &rounds);
             }
-            // (ponytail: a node down holds the fold up, and a cursor over the cap its reads)
             let len = self.cursor.len();
             (self.fold_at, self.fold_after) = next_fold(len, answers.is_ok(), now);
+        }
+        // a cursor still over what a node reads from is not sent, as every node would refuse
+        // it: the poll gets nothing, and the next folds again, a `FOLD_RETRY` on, till
+        // retention took enough of it on every node (spec/cursor/CursorBound.tla, Hold).
+        // While more writer logs than that are live, or a node down holds the fold up, the
+        // reader reads nothing (spec/README.md, Not verified)
+        if self.cursor.len() > crate::proto::MAX_CURSOR_LOGS {
+            return Ok(None);
         }
         let req = Control::ReadCursor {
             stream: self.stream.clone(),
@@ -1505,10 +1512,12 @@ mod props {
     }
 
     /// A node over TCP for one stream it alone holds: `gone` writer logs (`pod-<n>`, epoch 1)
-    /// retention took to 1, and one batch of `pod-new` holding "after". What it counts: the
-    /// rounds of `Control::Ends` asked, and the cursors reads came with.
+    /// retention took to 1, `live` ones (`live-<n>`) it holds to 1, and one batch of `pod-new`
+    /// holding "after". What it counts: the rounds of `Control::Ends` asked, and the cursors
+    /// reads came with.
     async fn fake_node(
         gone: usize,
+        live: usize,
     ) -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -1543,8 +1552,10 @@ mod props {
                                 }
                                 Control::Ends { .. } => {
                                     e.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                    let ends =
-                                        (0..gone).map(|i| (format!("pod-{i}"), 1, 1, 1)).collect();
+                                    let ends = (0..gone)
+                                        .map(|i| (format!("pod-{i}"), 1, 1, 1))
+                                        .chain((0..live).map(|i| (format!("live-{i}"), 1, 0, 1)))
+                                        .collect();
                                     json(ControlResp::Ends {
                                         ends,
                                         newest: vec![],
@@ -1589,7 +1600,7 @@ mod props {
     #[tokio::test]
     async fn a_poll_forgets_what_retention_took_by_a_round_per_node_and_one_then_reads() {
         let n = FOLD_AT;
-        let (addr, ends, reads) = fake_node(n).await;
+        let (addr, ends, reads) = fake_node(n, 0).await;
         let client = Client::connect(&[addr.as_str()], "tok").unwrap();
         let named: Cursor = (0..n)
             .map(|i| {
@@ -1621,6 +1632,45 @@ mod props {
             c.cursor().keys().map(|l| &l.writer[..]).collect::<Vec<_>>(),
             ["pod-new"]
         );
+    }
+
+    /// Why: a node refuses a read whose cursor names more than `MAX_CURSOR_LOGS` writer logs,
+    /// and a reader's cursor stays over that while retention has not taken enough of them on
+    /// every node (more writers live than the cap, a node behind or down: the cursor-writers
+    /// scenario's "a cursor names at most 4096 writer logs: 4160"). Such a read is never sent
+    /// (spec/cursor/CursorBound.tla, Hold): the poll gets nothing till a fold takes it under.
+    #[tokio::test]
+    async fn a_cursor_over_the_cap_is_held_not_sent() {
+        let max = crate::proto::MAX_CURSOR_LOGS;
+        for n in [max + 1, max] {
+            let (addr, _, reads) = fake_node(0, n).await;
+            let client = Client::connect(&[addr.as_str()], "tok").unwrap();
+            let named: Cursor = (0..n)
+                .map(|i| {
+                    let log = LogId {
+                        stream: "s".into(),
+                        writer: format!("live-{i}"),
+                        epoch: 1,
+                    };
+                    (log, 1)
+                })
+                .collect();
+            let mut c = client.consumer_at("s", named);
+            let poll = tokio::time::timeout(std::time::Duration::from_secs(20), c.poll(1 << 20));
+            poll.await.expect("a poll that ends").unwrap();
+            let sent: Vec<usize> = reads.lock().iter().map(|r| r.len()).collect();
+            if n > max {
+                assert!(sent.is_empty(), "reads sent with cursors of {sent:?} logs");
+                assert_eq!(
+                    c.cursor().len(),
+                    n,
+                    "nothing forgotten that retention did not take"
+                );
+            } else {
+                assert!(!sent.is_empty(), "a cursor at the cap is sent");
+                assert!(sent.iter().all(|&l| l <= max), "{sent:?}");
+            }
+        }
     }
 
     /// Why: a writer that never comes back (a pod renamed on every rollout) is never fenced,

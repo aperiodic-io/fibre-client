@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -372,5 +373,36 @@ func TestAskingWhatIsGoneOfALongCursorIsNotQuadratic(t *testing.T) {
 	small, large := ask(128), ask(4096)
 	if large >= 180*small {
 		t.Fatalf("%v for 128 logs, %v for 4,096", small, large)
+	}
+}
+
+// Why: a node refuses a read whose cursor names more than maxCursorLogs writer logs, and a
+// reader's cursor stays over that while retention has not taken enough of them on every node
+// (more writers live than the cap, a node behind or down: the cursor-writers scenario's "a
+// cursor names at most 4096 writer logs: 4160"). Such a read is never sent
+// (spec/cursor/CursorBound.tla, Hold): the poll gets nothing till a fold takes it under. Here
+// the node does not answer, and the fold is not due: a poll that tried the read would fail.
+func TestACursorOverTheCapIsHeldNotSent(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close() // (nobody listens there now)
+	cl, err := Connect([]string{"tcp://" + addr}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := Cursor{}
+	for i := range maxCursorLogs + 1 {
+		over[Log{fmt.Sprintf("live-%d", i), 1}] = 1
+	}
+	c := cl.ConsumerAt("s", over)
+	c.foldAfter = time.Now().Add(time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	evs, err := c.Poll(ctx, 1<<20)
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("a read with %d logs was tried: %d events, %v", len(over), len(evs), err)
 	}
 }

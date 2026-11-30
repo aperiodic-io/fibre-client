@@ -837,8 +837,14 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	// that was kept that long (a group's, a checkpoint's) before it is read from
 	if now := time.Now(); len(c.cursor) >= c.foldAt && !now.Before(c.foldAfter) {
 		err := c.fold(ctx)
-		// (a node down holds the fold up, and a cursor over the cap its reads)
 		c.foldAt, c.foldAfter = nextFold(len(c.cursor), err == nil, now)
+	}
+	// a cursor still over what a node reads from is not sent, as every node would refuse it:
+	// the poll gets nothing, and the next folds again, foldRetry on, till retention took
+	// enough of it on every node (spec/cursor/CursorBound.tla, Hold). While more writer logs
+	// than that are live, or a node down holds the fold up, the reader reads nothing
+	if len(c.cursor) > maxCursorLogs {
+		return nil, 0, nil
 	}
 	body, err := json.Marshal(control{Op: "read_cursor", Stream: c.stream, Cursor: c.cursor.wire(), MaxBytes: &maxBytes})
 	if err != nil {
