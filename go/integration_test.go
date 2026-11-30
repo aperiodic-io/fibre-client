@@ -113,6 +113,7 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 		t.Fatal(err)
 	}
 	cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
+	cfg["dedup_window_ms"] = 300000 // (off unless configured: replicas' copies are dropped)
 	if edit != nil {
 		edit(cfg)
 	}

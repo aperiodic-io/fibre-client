@@ -29,6 +29,9 @@ async fn main() -> anyhow::Result<()> {
     let duration = Duration::from_secs(arg(&args, "--duration", 30));
     let warmup = Duration::from_secs(arg(&args, "--warmup", 5));
     let producers: usize = arg(&args, "--producers", 8);
+    // producer w writes stream `<stream>-<w % streams>`, sent to that stream's node (0: all
+    // write `<stream>`)
+    let streams: usize = arg(&args, "--streams", 0);
     let symbols: usize = arg(&args, "--symbols", 3);
     let dup_rate: f64 = arg(&args, "--dup-rate", 0.0);
     let in_flight: usize = arg(&args, "--in-flight", 2000);
@@ -42,8 +45,6 @@ async fn main() -> anyhow::Result<()> {
         .map(|a| a.parse())
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mc = MeshClient::new(addrs, arg(&args, "--token", "in-cluster".to_string()))?;
-    let preferred =
-        (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % mc.node_count() as u64) as usize;
     let copies = mc.node_count().min(2) as u8;
     let permits = Arc::new(tokio::sync::Semaphore::new(in_flight));
     let (acked, bytes, errors) = (
@@ -56,7 +57,14 @@ async fn main() -> anyhow::Result<()> {
     let (measure_from, end) = (start + warmup, start + warmup + duration);
     let mut tasks = vec![];
     for w in 0..producers {
-        let (mc, stream, permits) = (mc.clone(), stream.clone(), permits.clone());
+        let (mc, permits) = (mc.clone(), permits.clone());
+        let stream = if streams > 0 {
+            format!("{stream}-{}", w % streams)
+        } else {
+            stream.clone()
+        };
+        let preferred =
+            (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % mc.node_count() as u64) as usize;
         let (acked, bytes, errors, lat) =
             (acked.clone(), bytes.clone(), errors.clone(), lat.clone());
         tasks.push(tokio::spawn(async move {

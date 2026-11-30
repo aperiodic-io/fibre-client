@@ -672,6 +672,13 @@ pub enum Kind {
     /// version before it refuses the frame (an unknown kind), never serves it as a feed of
     /// every stream.
     SubscribeMany = 12,
+    /// Several replicates to one peer in one frame (docs/AGENT-APPENDS-PLAN.md, item 4;
+    /// crates/models/src/replicate_many.rs), `encode_replicate_many`'s body, answered by one
+    /// `Ack` frame of one ack per batch, in order (`encode_acks`). Each batch is taken exactly as
+    /// a `Replicate` of it would be: only the frame is shared. Sent only to a peer whose hello
+    /// answer says `PEER_PROTOCOL` 1 or above: a node of a version before it closes the
+    /// connection on an unknown kind.
+    ReplicateMany = 13,
 }
 
 impl Kind {
@@ -689,6 +696,7 @@ impl Kind {
             10 => Kind::Push,
             11 => Kind::Raft,
             12 => Kind::SubscribeMany,
+            13 => Kind::ReplicateMany,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -739,6 +747,75 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
     b.put_u32_le(origin);
     b.put_slice(batch);
     b.freeze()
+}
+
+/// The peer protocol this version speaks, in a node's answer to a peer's hello (`u32`, little
+/// endian). A node of a version before it answers with an empty body: 0.
+/// 1: `Kind::ReplicateMany`.
+pub const PEER_PROTOCOL: u32 = 1;
+
+/// The peer protocol a hello's answer says (`PEER_PROTOCOL`): 0 for an empty one.
+pub fn peer_protocol(answer: &[u8]) -> u32 {
+    answer
+        .get(..4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
+/// none empty.
+pub fn encode_replicate_many(origin: u32, batches: &[Bytes]) -> Bytes {
+    let n: usize = batches.iter().map(|b| 4 + b.len()).sum();
+    let mut b = BytesMut::with_capacity(4 + n);
+    b.put_u32_le(origin);
+    for x in batches {
+        b.put_u32_le(x.len() as u32);
+        b.put_slice(x);
+    }
+    b.freeze()
+}
+
+/// `encode_replicate_many`'s origin and batches, each a slice of `body`.
+pub fn decode_replicate_many(body: Bytes) -> Result<(u32, Vec<Bytes>)> {
+    let (origin, parts) = replicate_many_parts(&body).context("a damaged replicate frame")?;
+    Ok((origin, parts.into_iter().map(|r| body.slice(r)).collect()))
+}
+
+/// The batches of a `Kind::ReplicateMany` body, where each lies in it (Kani: `proofs`).
+fn replicate_many_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
+    let word = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let origin = word(0)?;
+    let (mut at, mut out) = (4, vec![]);
+    while at < b.len() {
+        let n = word(at)? as usize;
+        let r = at + 4
+            ..(at + 4)
+                .checked_add(n)
+                .filter(|&end| n > 0 && end <= b.len())?;
+        at = r.end;
+        out.push(r);
+    }
+    (!out.is_empty()).then_some((origin, out))
+}
+
+/// The answer to a `Kind::ReplicateMany`: each batch's ack, in order.
+pub fn encode_acks(acks: &[Ack]) -> Bytes {
+    let mut b = BytesMut::with_capacity(10 * acks.len());
+    for a in acks {
+        b.put_slice(&a.encode());
+    }
+    b.freeze()
+}
+
+/// `encode_acks`' acks, refused unless there is one for each of the frame's `n` batches.
+pub fn decode_acks(body: Bytes, n: usize) -> Result<Vec<Ack>> {
+    ensure!(
+        body.len() == 10 * n,
+        "{} bytes of acks for {n} batches",
+        body.len()
+    );
+    (0..n)
+        .map(|i| Ack::decode(body.slice(10 * i..10 * i + 10)))
+        .collect()
 }
 
 pub fn decode_replicate(mut body: Bytes) -> Result<(u32, Bytes)> {
@@ -1715,6 +1792,82 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    fn ack() -> impl Strategy<Value = Ack> {
+        let status = prop::sample::select(vec![
+            AckStatus::Ok,
+            AckStatus::Duplicate,
+            AckStatus::Conflict,
+            AckStatus::Unknown,
+            AckStatus::Rejected,
+        ]);
+        (status, any::<u8>(), any::<u32>(), any::<u32>()).prop_map(
+            |(status, copies, nodes, crc)| Ack {
+                status,
+                copies,
+                nodes,
+                crc,
+            },
+        )
+    }
+
+    proptest! {
+        /// Why: a `ReplicateMany` frame carries many streams' batches to a peer, which stores
+        /// each as its own `Replicate` and answers one ack per batch; the origin credits batch i
+        /// from ack i alone (crates/models/src/replicate_many.rs, `ack_per_batch`). A frame
+        /// misread hands the peer other bytes than the origin sent (a batch split or two run
+        /// together), and an answer misread credits a batch with another's ack. Each reads back
+        /// what was written; cut short it is refused or a frame of the batches before the cut; with
+        /// a byte after it, it is refused; a damaged byte is
+        /// refused or read as exactly the bytes it now is (no byte skipped or read twice); an
+        /// answer of another count of acks is refused whole; any bytes never panic.
+        #[test]
+        fn a_frame_of_replicates_and_its_acks_read_back_and_damage_is_refused_or_read_as_it_is(
+            origin in any::<u32>(),
+            batches in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..40), 1..6),
+            acks in prop::collection::vec(ack(), 0..6),
+            cut in any::<prop::sample::Index>(),
+            at in any::<prop::sample::Index>(),
+            flip in 1u8..,
+            junk in prop::collection::vec(any::<u8>(), 0..80),
+        ) {
+            let batches: Vec<Bytes> = batches.into_iter().map(Bytes::from).collect();
+            let b = encode_replicate_many(origin, &batches);
+            prop_assert_eq!(decode_replicate_many(b.clone()).unwrap(), (origin, batches.clone()));
+            prop_assert_eq!(Kind::from_u8(Kind::ReplicateMany as u8).unwrap(), Kind::ReplicateMany);
+            // (cut where a batch ends, it is a frame of the batches before: the frame's own
+            // length is what keeps a frame whole)
+            if let Ok((o, read)) = decode_replicate_many(b.slice(..cut.index(b.len()))) {
+                prop_assert!(o == origin && read.len() < batches.len());
+                prop_assert_eq!(&read[..], &batches[..read.len()]);
+            }
+            prop_assert!(decode_replicate_many(Bytes::from([&b[..], &[0]].concat())).is_err());
+            let mut d = b.to_vec();
+            d[at.index(b.len())] ^= flip;
+            if let Ok((o, read)) = decode_replicate_many(Bytes::from(d.clone())) {
+                prop_assert!(read.iter().all(|b| !b.is_empty()), "an empty batch read");
+                prop_assert_eq!(&encode_replicate_many(o, &read)[..], &d[..]);
+            }
+            let _ = decode_replicate_many(Bytes::from(junk.clone()));
+
+            let a = encode_acks(&acks);
+            prop_assert_eq!(&decode_acks(a.clone(), acks.len()).unwrap(), &acks);
+            prop_assert!(decode_acks(a.clone(), acks.len() + 1).is_err());
+            if !acks.is_empty() {
+                prop_assert!(decode_acks(a.clone(), acks.len() - 1).is_err());
+            }
+            let _ = decode_acks(Bytes::from(junk), acks.len());
+        }
+
+        /// Why: an origin sends `ReplicateMany` only to a peer whose hello answer says it knows
+        /// it; a node of a version before it answers with an empty body, and one that is sent
+        /// the kind closes the connection, failing every request on it.
+        #[test]
+        fn a_hello_answer_says_its_peer_protocol_and_an_empty_one_says_0(v in any::<u32>()) {
+            prop_assert_eq!(peer_protocol(&v.to_le_bytes()), v);
+            prop_assert_eq!(peer_protocol(&[]), 0);
+        }
+    }
+
     fn inventory() -> impl Strategy<Value = Inventory> {
         let log = ("[a-z/]{1,20}", "[_a-z]{1,20}", any::<u64>());
         let log = log.prop_map(|(stream, writer, epoch)| LogId {
@@ -2150,6 +2303,35 @@ mod props {
                 let is_err = b.visit_events(|_, _, _| {}).is_err();
                 prop_assert!(is_err);
             }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `decode_replicate_many`'s parse of a peer's bytes never panics, and takes only a frame
+    /// of its form: an origin, then batches that are each non-empty, lie inside it one after
+    /// another with their length before each, and cover all of it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn replicate_many_parts_take_only_their_form() {
+        let b: [u8; 14] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        let b = &b[..n];
+        if let Some((origin, parts)) = replicate_many_parts(b) {
+            assert!(origin == u32::from_le_bytes(b[..4].try_into().unwrap()));
+            assert!(!parts.is_empty());
+            let mut at = 4;
+            for r in &parts {
+                assert!(r.start == at + 4 && r.end > r.start && r.end <= n);
+                let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+                assert!(r.end - r.start == len);
+                at = r.end;
+            }
+            assert!(at == n);
         }
     }
 }

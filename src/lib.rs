@@ -1345,6 +1345,94 @@ mod props {
         assert!(e.to_string().contains("no node took the feed"), "{e}");
     }
 
+    /// Three stand-in nodes for a delete: node 0, the stream's, answers a delete with
+    /// `answer` (none: it takes it and never answers, and the others' floor becomes `raised`),
+    /// and the floor as `lag`; nodes 1 and 2 answer the floor as `others` holds it.
+    async fn delete_nodes(answer: Option<u64>, lag: u64, others: u64, raised: u64) -> Vec<String> {
+        use crate::proto::Frame;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::AsyncWriteExt;
+        let floor = Arc::new(AtomicU64::new(others));
+        let mut addrs = vec![];
+        for node in 0..3 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(format!("tcp://{}", l.local_addr().unwrap()));
+            let floor = floor.clone();
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = l.accept().await {
+                    let floor = floor.clone();
+                    tokio::spawn(async move {
+                        let mut buf = bytes::BytesMut::new();
+                        while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                            let r = |r: ControlResp| {
+                                let body = serde_json::to_vec(&r).unwrap();
+                                Frame::new(Kind::ControlResp, f.req_id, body.into())
+                            };
+                            let out = match f.kind {
+                                Kind::Hello => Frame::new(Kind::Ack, f.req_id, Bytes::new()),
+                                _ => match serde_json::from_slice(&f.body).unwrap() {
+                                    Control::Floor { .. } if node == 0 => {
+                                        r(ControlResp::Deleted { epoch: lag })
+                                    }
+                                    Control::Floor { .. } => r(ControlResp::Deleted {
+                                        epoch: floor.load(Ordering::Relaxed),
+                                    }),
+                                    Control::Delete { .. } => match answer {
+                                        Some(epoch) => r(ControlResp::Deleted { epoch }),
+                                        None => {
+                                            floor.store(raised, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                    },
+                                    c => panic!("{c:?}"),
+                                },
+                            };
+                            let mut b = bytes::BytesMut::new();
+                            out.encode_into(&mut b);
+                            c.write_all(&b).await.unwrap();
+                        }
+                    });
+                }
+            });
+        }
+        addrs
+    }
+
+    /// Why: a delete applied twice deletes a writer that started in between, so the SDK sends
+    /// it to one node at most (precog#206). When that node does not answer, the stream's floor
+    /// asked of another says whether it took effect: risen since before the delete was sent,
+    /// the delete's answer; not risen, the outcome is unknown and the error says what to ask.
+    #[tokio::test]
+    async fn a_delete_whose_node_does_not_answer_is_told_by_the_floor_of_another() {
+        let sdk = |nodes: Vec<String>| {
+            let c =
+                Client::connect_with_timeout(&nodes, "t", std::time::Duration::from_millis(300));
+            c.unwrap()
+        };
+        let nodes = delete_nodes(None, 2, 3, 3).await;
+        let s = (0..64)
+            .map(|i| format!("s{i}"))
+            .find(|s| sdk(nodes.clone()).preferred(s) == 0)
+            .unwrap();
+        // answered: its answer
+        let c = sdk(delete_nodes(Some(5), 2, 3, 3).await);
+        assert_eq!(c.delete(&s).await.unwrap(), 5);
+        assert_eq!(c.deleted_below(&s).await.unwrap(), 2, "the stream's node's");
+        // not answered, the floor risen at the next node: done
+        let c = sdk(delete_nodes(None, 2, 3, 7).await);
+        assert_eq!(c.delete(&s).await.unwrap(), 7);
+        // not answered, the floor as it was: unknown
+        let c = sdk(delete_nodes(None, 2, 3, 3).await);
+        let e = format!("{:#}", c.delete(&s).await.unwrap_err());
+        assert!(
+            e.contains("outcome unknown") && e.contains("deleted_below"),
+            "{e}"
+        );
+        // nor lower
+        let c = sdk(delete_nodes(None, 2, 3, 1).await);
+        assert!(c.delete(&s).await.is_err());
+    }
+
     /// Why: a failed append says nothing of the batches still in flight. Forgetting their ids
     /// with it let the application's re-send of an event (most likely right after an error)
     /// leave beside the batch carrying its first copy, and reach the node first.
