@@ -8,6 +8,7 @@ puts it there."""
 import ctypes
 import os
 import sys
+import threading
 
 _NAME = {"darwin": "libprecog_codec.dylib", "win32": "precog_codec.dll"}.get(sys.platform, "libprecog_codec.so")
 _lib = None
@@ -30,24 +31,33 @@ def _codec():
 
 class Encoder:
     """One writer log's encoder: its events are encoded in sequence order, and each one encoded
-    must be stored before the next (the next names its bytes)."""
+    must be stored before the next (the next names its bytes). Safe to share between threads:
+    each call into the native encoder, and the copy of what it wrote, holds the encoder's lock
+    (ctypes lets go of the GIL inside a call: two at once raced on its memory, precog#206)."""
 
     def __init__(self, reset_events=0, arena_bytes=0):
+        self._lock = threading.Lock()
         self._c = _codec().precog_encoder(reset_events, arena_bytes)
 
     def encode(self, seq, event):
         """The event at sequence `seq` as its log stores it."""
         event = bytes(event)
-        n = _codec().precog_encode(self._c, seq, event, len(event))
-        if n < 0:
-            raise ValueError(f"an event of {len(event)} bytes the codec refuses")
-        return ctypes.string_at(_codec().precog_out(self._c), n)
+        with self._lock:
+            n = _codec().precog_encode(self._c, seq, event, len(event))
+            if n < 0:
+                raise ValueError(f"an event of {len(event)} bytes the codec refuses")
+            return ctypes.string_at(_codec().precog_out(self._c), n)
 
     def park(self):
         """Forgets the arena: the next event starts a new one."""
-        _codec().precog_park(self._c)
+        with self._lock:
+            _codec().precog_park(self._c)
 
     def __del__(self):
-        if getattr(self, "_c", None):
-            _codec().precog_encoder_free(self._c)
-            self._c = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if self._c:
+                _codec().precog_encoder_free(self._c)
+                self._c = None

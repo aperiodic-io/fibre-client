@@ -20,7 +20,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// The node image the tests run by default: the precog commit this client's protocol is of.
-pub const IMAGE: &str = "ghcr.io/aperiodic-io/precog:sha-538f1a106f6f48322c86d35dced3df76b31e5b9a";
+pub const IMAGE: &str = "ghcr.io/aperiodic-io/precog:sha-7b6f957322419791b07bc37ea8ac8c22a2d50a26";
 /// The token every node takes, unless [`Options::token`] says otherwise.
 pub const TOKEN: &str = "testkit";
 const RPC: u16 = 7000;

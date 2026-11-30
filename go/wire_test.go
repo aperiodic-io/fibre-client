@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"hash/crc32"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -226,5 +228,50 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	}
 	if es := r.entries(); len(es) != 1 || string(es[0].Key) != "k1" || !bytes.Equal(es[0].Value, []byte("v\xff")) {
 		t.Errorf("latest: %+v", es)
+	}
+}
+
+// pcb2 builds a PCB2 batch of one event whose stated payload length is n, of the bytes given,
+// first sequence `first` and count `count`, its CRC good.
+func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
+	le := binary.LittleEndian
+	b := []byte("PCB2")
+	b = le.AppendUint16(b, 1)
+	b = append(b, 's')
+	b = le.AppendUint16(b, 1)
+	b = append(b, 'w')
+	b = le.AppendUint64(b, 1) // epoch
+	b = le.AppendUint64(b, first)
+	b = le.AppendUint32(b, count)
+	b = le.AppendUint32(b, 0) // ident
+	b = le.AppendUint64(b, 0) // event time
+	b = le.AppendUint16(b, 0) // key length
+	b = le.AppendUint32(b, n)
+	b = append(b, payload...)
+	return le.AppendUint32(b, crc32.Checksum(b, castagnoli))
+}
+
+// Why: a batch from a node is bounded by its frame, but a length inside it is the sender's
+// claim. A truncated field allocated a zero buffer of the claimed size, up to 4 GiB, before
+// the batch was refused (precog#206): a hostile or broken node could exhaust a client. And a
+// batch whose sequences overflow is refused, as Rust refuses it.
+func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
+	if _, err := parseBatch(pcb2(5, 1, 3, []byte("abc"))); err != nil {
+		t.Fatalf("a good batch: %v", err)
+	}
+	huge := pcb2(5, 1, 0xFFFF_FFF0, []byte("abc"))
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err := parseBatch(huge)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("a payload past the batch was taken")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Fatalf("refusing it allocated %d bytes", got)
+	}
+	if _, err := parseBatch(pcb2(^uint64(0), 2, 3, []byte("abc"))); err == nil {
+		t.Fatal("sequences past 2^64 were taken")
 	}
 }

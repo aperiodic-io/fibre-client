@@ -155,7 +155,7 @@ export class Precog {
   writer(stream, { writer = `sdk-${crypto.randomUUID().slice(0, 18)}`, epoch = BigInt(Date.now()) * 1_000_000n } = {}) {
     const at = `${path(stream)}/events`;
     const encoder = new Encoder();
-    let [seq, pending, queue] = [0, null, Promise.resolve()];
+    let [seq, pending, queue, closed] = [0, null, Promise.resolve(), false];
     // (an event in a new log goes again from a reset: the old log's arena is not the new one's)
     const encode = (body, time) => ({ body, time, seq, bytes: encoder.encode(seq, body) });
     const send = async () => {
@@ -193,14 +193,17 @@ export class Precog {
        *  microseconds since 1970): where it is stored, and `next_seq`. Appends made at once
        *  go one after the other, in the order they were made. */
       append: (body, { timeUs = Date.now() * 1000 } = {}) => {
+        if (closed) return Promise.reject(new TypeError('the writer was closed'));
         const done = queue.then(() => append(body, timeUs));
         queue = done.catch(() => {});
         return done;
       },
-      /** Gives the writer's encoder back: it appends nothing more. */
+      /** Gives the writer's encoder back once the appends made before settle: it appends
+       *  nothing more (one in flight still uses the encoder: precog#206). */
       close: () => {
+        closed = true;
         dropped.unregister(w);
-        encoder.free();
+        queue.then(() => encoder.free());
       },
       /** The writer log it writes now. */
       get log() {

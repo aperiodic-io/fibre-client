@@ -102,3 +102,24 @@ test('appends made at once go one after the other', async () => {
   assert.deepEqual([...s.keys.values()], fixture.encoded);
   await s.close();
 });
+
+// Why: a writer closed while an append is in flight freed its encoder at once, and the
+// append's refusal then parked the freed handle: a native call on memory that is no longer
+// the encoder's (precog#206). A park of a freed encoder does nothing, and a writer gives its
+// encoder back once what was queued settles; it appends nothing after close.
+test('a writer closed during an append frees its encoder after it, and appends no more', async () => {
+  const enc = new Encoder();
+  enc.free();
+  enc.park(); // (nothing to forget, and no native call on a freed handle)
+  assert.throws(() => enc.encode(0, events[0]), /freed/);
+  const s = await fake();
+  const c = new Precog({ url: s.url, key: 'good', backoffMs: 1 });
+  const w = c.writer('acme/closing', { writer: 'w', epoch: 3n });
+  await w.append(events[0]);
+  s.faults.push('413');
+  const pending = w.append(events[1]);
+  w.close();
+  await assert.rejects(pending, (e) => e.status === 413);
+  await assert.rejects(w.append(events[2]), /closed/);
+  await s.close();
+});

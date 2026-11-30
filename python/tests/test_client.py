@@ -6,6 +6,18 @@ from fake import EPOCH, Fake
 from precog import Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Unauthorized
 
 
+class Url(unittest.TestCase):
+    def test_a_url_of_another_scheme_or_no_host_is_refused_before_any_connection(self):
+        # Why: the key goes in a header of every request. A scheme that is not exactly https
+        # was sent over plain HTTP ("htps://", "ftp://": precog#206): only http and https
+        # with a host are taken, the rest refused before a byte is sent.
+        for url in ["htps://door.example", "ftp://door.example", "door.example", "https:///v1", "http://"]:
+            with self.assertRaises(ValueError, msg=url):
+                Precog(url, "good")
+        for url in ["https://door.example", "http://127.0.0.1:8080/base"]:
+            Precog(url, "good")
+
+
 class Client(unittest.TestCase):
     def door(self, **opts):
         s = Fake(**opts)

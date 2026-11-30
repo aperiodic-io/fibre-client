@@ -111,3 +111,45 @@ class Library(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Lock(unittest.TestCase):
+    # Why: ctypes lets go of the GIL inside a native call, so two threads sharing an encoder
+    # raced on its memory: an encode against another's copy of the output, or a park
+    # (precog#206). Every native call of an encoder, and the copy of what it wrote, holds the
+    # encoder's lock.
+    def test_every_native_call_of_an_encoder_holds_its_lock(self):
+        import ctypes
+
+        out = ctypes.create_string_buffer(b"x")
+        held = []
+
+        class Native:
+            def precog_encoder(self, *_):
+                return 1
+
+            def precog_encode(self, *_):
+                held.append(enc._lock.locked())
+                return 1
+
+            def precog_out(self, _):
+                held.append(enc._lock.locked())
+                return ctypes.addressof(out)
+
+            def precog_park(self, _):
+                held.append(enc._lock.locked())
+
+            def precog_encoder_free(self, _):
+                held.append(enc._lock.locked())
+
+        native, real = Native(), precog_codec._codec
+        precog_codec._codec = lambda: native
+        try:
+            enc = Encoder()
+            self.assertEqual(enc.encode(0, b"x"), b"x")
+            enc.park()
+            enc.__del__()
+            enc.__del__()  # (freed once)
+        finally:
+            precog_codec._codec = real
+        self.assertEqual(held, [True] * 4)

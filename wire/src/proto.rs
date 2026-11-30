@@ -1834,6 +1834,8 @@ mod props {
             let b = encode_replicate_many(origin, &batches);
             prop_assert_eq!(decode_replicate_many(b.clone()).unwrap(), (origin, batches.clone()));
             prop_assert_eq!(Kind::from_u8(Kind::ReplicateMany as u8).unwrap(), Kind::ReplicateMany);
+            let empty = [batches.clone(), vec![Bytes::new()]].concat();
+            prop_assert!(decode_replicate_many(encode_replicate_many(origin, &empty)).is_err());
             // (cut where a batch ends, it is a frame of the batches before: the frame's own
             // length is what keeps a frame whole)
             if let Ok((o, read)) = decode_replicate_many(b.slice(..cut.index(b.len()))) {

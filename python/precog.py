@@ -112,6 +112,10 @@ class Precog:
     def __init__(self, url: str, key: str, *, retries: int = 5, backoff: float = 0.2,
                  timeout: float = 60.0, idle: float = 45.0):
         u = urlsplit(url)
+        # (the key goes in every request's header: a scheme that is not exactly http or https,
+        # or no host, is refused before any connection, not sent in the clear: precog#206)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError(f"not an http:// or https:// url with a host: {url!r}")
         self._tls, self._host, self._base = u.scheme == "https", u.netloc, u.path.rstrip("/")
         # (a key read from a file ends in a newline; http.client's error for a header it
         # will not send holds the header, so a bad key is refused here, unnamed)

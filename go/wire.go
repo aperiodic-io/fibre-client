@@ -132,16 +132,23 @@ type batch struct {
 	blockOff int // PCZ2: where the lz4 block starts
 }
 
-// reader takes little-endian fields off a byte slice; a short read sets err and yields zeros.
+// reader takes little-endian fields off a byte slice; a short read sets err and yields zeros
+// for a fixed-width field and nothing for a longer one: a claimed length is the sender's, and
+// allocating it before refusing the batch let a node exhaust the client (precog#206).
 type reader struct {
 	b   []byte
 	err error
 }
 
+var zeros [8]byte
+
 func (r *reader) take(n int) []byte {
 	if r.err != nil || n < 0 || len(r.b) < n {
 		r.err = errors.New("precog: truncated batch")
-		return make([]byte, max(n, 0))
+		if n >= 0 && n <= len(zeros) {
+			return zeros[:n]
+		}
+		return nil
 	}
 	v := r.b[:n]
 	r.b = r.b[n:]
@@ -174,7 +181,8 @@ func parseBatch(b []byte) (*batch, error) {
 	if !v1 {
 		r.u32() // ident
 	}
-	if r.err == nil && (stream == "" || writer == "" || count == 0 || count > maxEvents) {
+	if r.err == nil && (stream == "" || writer == "" || count == 0 || count > maxEvents ||
+		first+uint64(count) < first) {
 		return nil, errors.New("precog: bad batch header")
 	}
 	p.end = first + uint64(count)
@@ -193,7 +201,11 @@ func parseBatch(b []byte) (*batch, error) {
 				continue
 			}
 			r.take(k)
-			ev(i, t, r.take(int(n)))
+			payload := r.take(int(n))
+			if r.err != nil {
+				return nil, r.err
+			}
+			ev(i, t, payload)
 		}
 		if r.err == nil && len(r.b) != 0 {
 			return nil, errors.New("precog: trailing bytes in batch")

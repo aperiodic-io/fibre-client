@@ -38,7 +38,8 @@ export class Encoder {
   }
   /** Forgets the arena: the next event starts a new one. */
   park() {
-    exports().precog_park(this.#c);
+    // (a freed encoder has nothing to forget: no native call on its handle, precog#206)
+    if (this.#c !== undefined) exports().precog_park(this.#c);
   }
   /** Gives the encoder's memory back; it encodes nothing more. */
   free() {
