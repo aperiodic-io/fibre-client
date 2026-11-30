@@ -151,6 +151,23 @@ type conn struct {
 	nextID uint64
 	err    error
 	done   chan struct{}
+	// the protocol its hello answer said: 2 and above take AppendMany
+	proto uint32
+	// appends waiting for its next AppendMany frame, and how many frames are unanswered
+	qmu     sync.Mutex
+	waiting []waiter
+	out     int
+}
+
+// waiter is an append waiting for its frame: its Append body, and where its answer goes.
+type waiter struct {
+	body []byte
+	ch   chan answer
+}
+
+type answer struct {
+	f   frame
+	err error
 }
 
 type frame struct {
@@ -167,10 +184,15 @@ func dial(ctx context.Context, addr, token string) (*conn, error) {
 	c := &conn{nc: nc, pending: map[uint64]chan frame{}, feeds: map[uint64]chan frame{}, nextID: 1, done: make(chan struct{})}
 	go c.readLoop()
 	body, _ := json.Marshal(hello{Token: token})
-	// the node answers an accepted hello with an empty Ack and closes the connection otherwise
-	if _, err := c.call(ctx, kindHello, body); err != nil {
+	// the node answers an accepted hello with an Ack of its protocol (empty before AppendMany)
+	// and closes the connection otherwise
+	f, err := c.call(ctx, kindHello, body)
+	if err != nil {
 		c.fail(err)
 		return nil, fmt.Errorf("precog: hello to %s: %w", addr, err)
+	}
+	if len(f.body) >= 4 {
+		c.proto = binary.LittleEndian.Uint32(f.body)
 	}
 	return c, nil
 }
@@ -282,6 +304,10 @@ type Client struct {
 	addrs []string
 	token string
 	links []link
+	// AppendWindow is how many AppendMany frames a node may have unanswered: the appends waiting
+	// for it meanwhile go together in the next. 0: each append alone. Set it before the first
+	// append.
+	AppendWindow int
 }
 
 type link struct {
@@ -294,7 +320,7 @@ func Connect(nodes []string, token string) (*Client, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("precog: no nodes")
 	}
-	cl := &Client{token: token, links: make([]link, len(nodes))}
+	cl := &Client{token: token, links: make([]link, len(nodes)), AppendWindow: 8}
 	for _, n := range nodes {
 		a, ok := strings.CutPrefix(n, "tcp://")
 		if _, _, err := net.SplitHostPort(a); !ok || err != nil {
@@ -354,15 +380,105 @@ func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (fram
 	}
 	f, err := c.call(ctx, kind, body)
 	if err != nil {
-		l := &cl.links[i]
-		l.mu.Lock()
-		if l.c == c {
-			l.c = nil
-			c.fail(err)
-		}
-		l.mu.Unlock()
+		cl.drop(i, c, err)
 	}
 	return f, err
+}
+
+// drop takes c off link i, if it is still there, and fails it.
+func (cl *Client) drop(i int, c *conn, err error) {
+	l := &cl.links[i]
+	l.mu.Lock()
+	if l.c == c {
+		l.c = nil
+		c.fail(err)
+	}
+	l.mu.Unlock()
+}
+
+// appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
+// frame to it, with every append waiting when that frame goes, at most AppendWindow frames
+// unanswered (precog's crates/models/src/append_many.rs); alone, as an Append, to a node whose
+// hello said no protocol, or with a window of 0.
+func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	c, err := cl.link(ctx, i)
+	if err != nil {
+		return frame{}, err
+	}
+	if cl.AppendWindow <= 0 || c.proto < 2 {
+		return cl.call(ctx, i, kindAppend, body)
+	}
+	ch := make(chan answer, 1)
+	c.qmu.Lock()
+	c.waiting = append(c.waiting, waiter{body, ch})
+	start := c.out < cl.AppendWindow
+	if start {
+		c.out++
+	}
+	c.qmu.Unlock()
+	if start {
+		go cl.flush(i, c)
+	}
+	select {
+	case a := <-ch:
+		return a.f, a.err
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	}
+}
+
+// flush sends node i what waits for it on c, a frame at a time, until nothing does: a frame of
+// one as an Append. Ack k is append k's, and an answer that is not one ack each fails them all:
+// each is then retried on its own (append).
+func (cl *Client) flush(i int, c *conn) {
+	for {
+		c.qmu.Lock()
+		if len(c.waiting) == 0 {
+			c.out--
+			c.qmu.Unlock()
+			return
+		}
+		// (as many as a frame holds, and at least one)
+		n, size := 1, 4+len(c.waiting[0].body)
+		for n < len(c.waiting) && size+4+len(c.waiting[n].body) <= maxFrameBytes-1024 {
+			size += 4 + len(c.waiting[n].body)
+			n++
+		}
+		group := append([]waiter(nil), c.waiting[:n]...)
+		c.waiting = c.waiting[n:]
+		c.qmu.Unlock()
+		kind, body := byte(kindAppend), group[0].body
+		if n > 1 {
+			bodies := make([][]byte, n)
+			for k, w := range group {
+				bodies[k] = w.body
+			}
+			kind, body = kindAppendMany, encodeAppendMany(bodies)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		f, err := c.call(ctx, kind, body)
+		cancel()
+		if err != nil {
+			cl.drop(i, c, err)
+		}
+		acks := [][]byte{f.body}
+		if err == nil && kind == kindAppendMany {
+			if f.kind != kindAck {
+				err = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
+			} else {
+				acks, err = decodeAcks(f.body, n)
+			}
+		}
+		for k, w := range group {
+			if err != nil {
+				w.ch <- answer{err: err}
+			} else {
+				w.ch <- answer{f: frame{f.kind, acks[k]}}
+			}
+		}
+	}
 }
 
 // control sends a control request to the first node that answers, from `start` round-robin.
@@ -400,7 +516,7 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 	node := preferred % n
 	var last error
 	for attempt := 1; ; attempt++ {
-		f, err := cl.call(ctx, node, kindAppend, body)
+		f, err := cl.appendOnce(ctx, node, body)
 		switch {
 		case err != nil:
 			last = err

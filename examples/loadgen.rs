@@ -44,7 +44,12 @@ async fn main() -> anyhow::Result<()> {
         .split(',')
         .map(|a| a.parse())
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mc = MeshClient::new(addrs, arg(&args, "--token", "in-cluster".to_string()))?;
+    let mut mc = MeshClient::new(addrs, arg(&args, "--token", "in-cluster".to_string()))?;
+    // (frames of appends a node may have unanswered: 0 sends each alone)
+    let window = arg(&args, "--append-window", 8);
+    std::sync::Arc::get_mut(&mut mc)
+        .expect("not yet shared")
+        .append_window = window;
     let copies = mc.node_count().min(2) as u8;
     let permits = Arc::new(tokio::sync::Semaphore::new(in_flight));
     let (acked, bytes, errors) = (

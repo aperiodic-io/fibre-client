@@ -33,6 +33,9 @@ const (
 	// a live feed of a set of streams: its first frame opens it, later ones on its req_id
 	// change the set (#273)
 	kindSubscribeMany = 12
+	// several appends to one node in one frame, one ack each in order; sent only to a node whose
+	// hello answer says protocol 2 or above (precog's crates/models/src/append_many.rs)
+	kindAppendMany = 14
 
 	maxFrameBytes = 16 << 20
 	maxBatchBytes = 8 << 20
@@ -56,6 +59,29 @@ func encodeFrame(kind byte, reqID uint64, body []byte) []byte {
 // encodeAppend is an Append body: u8 copies | batch.
 func encodeAppend(copies byte, batch []byte) []byte {
 	return append([]byte{copies}, batch...)
+}
+
+// encodeAppendMany is an AppendMany body: repeated (u32 len | append), each an Append body.
+func encodeAppendMany(appends [][]byte) []byte {
+	var b []byte
+	for _, a := range appends {
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(a)))
+		b = append(b, a...)
+	}
+	return b
+}
+
+// decodeAcks splits an AppendMany's answer into its acks, refused unless there is one for each
+// of the frame's n appends.
+func decodeAcks(body []byte, n int) ([][]byte, error) {
+	if len(body) != 10*n {
+		return nil, fmt.Errorf("precog: %d bytes of acks for %d appends", len(body), n)
+	}
+	acks := make([][]byte, n)
+	for i := range acks {
+		acks[i] = body[10*i : 10*i+10]
+	}
+	return acks, nil
 }
 
 type logID struct {

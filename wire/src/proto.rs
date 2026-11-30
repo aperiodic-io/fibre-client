@@ -679,6 +679,13 @@ pub enum Kind {
     /// answer says `PEER_PROTOCOL` 1 or above: a node of a version before it closes the
     /// connection on an unknown kind.
     ReplicateMany = 13,
+    /// Several appends to one node in one frame (docs/AGENT-APPENDS-PLAN.md, item 5;
+    /// crates/models/src/append_many.rs), `encode_append_many`'s body, answered by one `Ack`
+    /// frame of one ack per append, in order (`encode_acks`). Each append is served exactly as
+    /// an `Append` of it would be: only the frame is shared. Sent only to a node whose hello
+    /// answer says `PEER_PROTOCOL` 2 or above: a node of a version before it closes the
+    /// connection on an unknown kind.
+    AppendMany = 14,
 }
 
 impl Kind {
@@ -697,6 +704,7 @@ impl Kind {
             11 => Kind::Raft,
             12 => Kind::SubscribeMany,
             13 => Kind::ReplicateMany,
+            14 => Kind::AppendMany,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -749,10 +757,11 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
     b.freeze()
 }
 
-/// The peer protocol this version speaks, in a node's answer to a peer's hello (`u32`, little
-/// endian). A node of a version before it answers with an empty body: 0.
-/// 1: `Kind::ReplicateMany`.
-pub const PEER_PROTOCOL: u32 = 1;
+/// The protocol this version speaks, in a node's answer to a hello, a peer's or a client's
+/// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
+/// answers with an empty body: 0.
+/// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`.
+pub const PEER_PROTOCOL: u32 = 2;
 
 /// The peer protocol a hello's answer says (`PEER_PROTOCOL`): 0 for an empty one.
 pub fn peer_protocol(answer: &[u8]) -> u32 {
@@ -782,9 +791,15 @@ pub fn decode_replicate_many(body: Bytes) -> Result<(u32, Vec<Bytes>)> {
 
 /// The batches of a `Kind::ReplicateMany` body, where each lies in it (Kani: `proofs`).
 fn replicate_many_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> {
+    let origin = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+    Some((origin, parts(b, 4)?))
+}
+
+/// The parts of `b` from `at` on, `repeated (u32 len | part)`, where each lies in it: at least
+/// one, none empty, covering the rest of `b` (Kani: `proofs`).
+fn parts(b: &[u8], mut at: usize) -> Option<Vec<std::ops::Range<usize>>> {
     let word = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
-    let origin = word(0)?;
-    let (mut at, mut out) = (4, vec![]);
+    let mut out = vec![];
     while at < b.len() {
         let n = word(at)? as usize;
         let r = at + 4
@@ -794,7 +809,24 @@ fn replicate_many_parts(b: &[u8]) -> Option<(u32, Vec<std::ops::Range<usize>>)> 
         at = r.end;
         out.push(r);
     }
-    (!out.is_empty()).then_some((origin, out))
+    (!out.is_empty()).then_some(out)
+}
+
+/// `Kind::AppendMany`'s body: `repeated (u32 len | append)`, each an `Append`'s body
+/// (`encode_append`), at least one, none empty.
+pub fn encode_append_many(appends: &[Bytes]) -> Bytes {
+    let mut b = BytesMut::with_capacity(appends.iter().map(|a| 4 + a.len()).sum());
+    for a in appends {
+        b.put_u32_le(a.len() as u32);
+        b.put_slice(a);
+    }
+    b.freeze()
+}
+
+/// `encode_append_many`'s appends, each a slice of `body`.
+pub fn decode_append_many(body: Bytes) -> Result<Vec<Bytes>> {
+    let parts = parts(&body, 0).context("a damaged append frame")?;
+    Ok(parts.into_iter().map(|r| body.slice(r)).collect())
 }
 
 /// The answer to a `Kind::ReplicateMany`: each batch's ack, in order.
@@ -939,8 +971,10 @@ pub fn decode_record_key(mut b: &[u8]) -> Result<(LogId, bool)> {
     ))
 }
 
+/// The crc a batch ends with: 0 for bytes too short to hold one (a tenant's, not yet parsed).
 pub fn batch_crc(batch: &Bytes) -> u32 {
-    u32::from_le_bytes(batch[batch.len() - 4..].try_into().unwrap())
+    let at = batch.len().checked_sub(4);
+    at.map_or(0, |at| u32::from_le_bytes(batch[at..].try_into().unwrap()))
 }
 
 /// Hello body: JSON.
@@ -1860,6 +1894,49 @@ mod props {
             let _ = decode_acks(Bytes::from(junk), acks.len());
         }
 
+        /// Why: an `AppendMany` frame carries many streams' appends to a node, which serves
+        /// each as its own `Append` and answers one ack per append; the client settles append i
+        /// from ack i alone (crates/models/src/append_many.rs, `ack_per_batch`). A frame misread
+        /// hands the node other bytes than the client sent (an append split, or two run
+        /// together). Each reads back what was written; cut short it is refused or the appends
+        /// before the cut; with a byte after it, it is refused; a damaged byte is refused or read
+        /// as exactly the bytes it now is; any bytes never panic.
+        #[test]
+        fn a_frame_of_appends_reads_back_and_damage_is_refused_or_read_as_it_is(
+            appends in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..40), 1..6),
+            cut in any::<prop::sample::Index>(),
+            at in any::<prop::sample::Index>(),
+            flip in 1u8..,
+            junk in prop::collection::vec(any::<u8>(), 0..80),
+        ) {
+            let appends: Vec<Bytes> = appends.into_iter().map(Bytes::from).collect();
+            let b = encode_append_many(&appends);
+            prop_assert_eq!(decode_append_many(b.clone()).unwrap(), appends.clone());
+            if let Ok(read) = decode_append_many(b.slice(..cut.index(b.len()))) {
+                prop_assert!(read.len() < appends.len());
+                prop_assert_eq!(&read[..], &appends[..read.len()]);
+            }
+            prop_assert!(decode_append_many(Bytes::from([&b[..], &[0]].concat())).is_err());
+            let mut d = b.to_vec();
+            d[at.index(b.len())] ^= flip;
+            if let Ok(read) = decode_append_many(Bytes::from(d.clone())) {
+                prop_assert_eq!(&encode_append_many(&read)[..], &d[..]);
+            }
+            let _ = decode_append_many(Bytes::from(junk));
+        }
+
+        /// Why: an append's ack names its batch by the crc in the batch's last 4 bytes, and a
+        /// node and the gateway take it from a tenant's bytes before the batch is parsed (a
+        /// refusal's ack): bytes too short to hold one panicked the request's task. Any bytes
+        /// give their last 4 as the crc, and fewer give 0.
+        #[test]
+        fn a_batch_s_crc_is_its_last_4_bytes_and_shorter_bytes_give_0(
+            b in prop::collection::vec(any::<u8>(), 0..12),
+        ) {
+            let want = b.len().checked_sub(4).map_or(0, |at| u32::from_le_bytes(b[at..].try_into().unwrap()));
+            prop_assert_eq!(batch_crc(&Bytes::from(b)), want);
+        }
+
         /// Why: an origin sends `ReplicateMany` only to a peer whose hello answer says it knows
         /// it; a node of a version before it answers with an empty body, and one that is sent
         /// the kind closes the connection, failing every request on it.
@@ -2327,6 +2404,29 @@ mod proofs {
             assert!(origin == u32::from_le_bytes(b[..4].try_into().unwrap()));
             assert!(!parts.is_empty());
             let mut at = 4;
+            for r in &parts {
+                assert!(r.start == at + 4 && r.end > r.start && r.end <= n);
+                let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+                assert!(r.end - r.start == len);
+                at = r.end;
+            }
+            assert!(at == n);
+        }
+    }
+
+    /// `decode_append_many`'s parse of a client's bytes never panics, and takes only a frame of
+    /// its form: appends that are each non-empty, lie inside it one after another with their
+    /// length before each, and cover all of it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn append_many_parts_take_only_their_form() {
+        let b: [u8; 12] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        let b = &b[..n];
+        if let Some(parts) = parts(b, 0) {
+            assert!(!parts.is_empty());
+            let mut at = 0;
             for r in &parts {
                 assert!(r.start == at + 4 && r.end > r.start && r.end <= n);
                 let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;

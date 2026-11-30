@@ -28,7 +28,14 @@ struct Link {
     down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// The smoothed round trip of the appends it answered, in µs (`Link::hedge`).
     srtt_us: std::sync::atomic::AtomicU64,
+    /// The protocol its last hello answer said (`PEER_PROTOCOL`): 0 until it is dialled.
+    protocol: std::sync::atomic::AtomicU32,
+    /// Appends waiting for its next frame, and how many frames are unanswered (`append`).
+    waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
 }
+
+/// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
+type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Frame>>);
 
 /// How long a node that failed is not asked (`Link::down_until`).
 const DOWN: Duration = Duration::from_millis(250);
@@ -41,6 +48,8 @@ impl Link {
             connecting: Default::default(),
             down_until: Default::default(),
             srtt_us: Default::default(),
+            protocol: Default::default(),
+            waiting: Default::default(),
         })
     }
 
@@ -73,13 +82,103 @@ impl Link {
         }
         let dialled = dial(&self.addr, token, timeout).await;
         match &dialled {
-            Ok(c) => {
+            Ok((c, protocol)) => {
+                // (before the connection is there to take: an append that finds it reads it)
+                self.protocol.store(*protocol, Ordering::Relaxed);
                 *self.conn.lock() = Some(c.clone());
                 *self.down_until.lock() = None;
             }
             Err(_) => *self.down_until.lock() = Some(crate::clock::now() + DOWN),
         }
-        dialled
+        dialled.map(|(c, _)| c)
+    }
+
+    /// An append's answer from the node over `c`: in the next `Kind::AppendMany` frame to it,
+    /// with every append waiting when that frame goes, at most `window` frames unanswered
+    /// (crates/models/src/append_many.rs); alone, as an `Append`, to a node whose hello said no
+    /// protocol, or with a window of 0.
+    async fn append(
+        self: &Arc<Self>,
+        c: &Arc<RpcClient>,
+        body: Bytes,
+        window: usize,
+        timeout: Duration,
+    ) -> Result<Frame> {
+        if window == 0 || self.protocol.load(Ordering::Relaxed) < 2 {
+            let t = crate::rpc::deadline(timeout, body.len());
+            return self.timed(c, Kind::Append, body, t).await;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let start = {
+            let mut g = self.waiting.lock();
+            g.0.push((body, tx));
+            let start = g.1 < window;
+            g.1 += start as usize;
+            start
+        };
+        if start {
+            let (link, c) = (self.clone(), c.clone());
+            tokio::spawn(async move { link.send_waiting(c, timeout).await });
+        }
+        rx.await.context("the frame to the node was dropped")?
+    }
+
+    /// Sends the node what waits for it, a frame at a time, until nothing does: a frame of one
+    /// as an `Append`.
+    async fn send_waiting(&self, c: Arc<RpcClient>, timeout: Duration) {
+        loop {
+            let group: Vec<Waiting> = {
+                let mut g = self.waiting.lock();
+                if g.0.is_empty() {
+                    g.1 -= 1;
+                    return;
+                }
+                // (as many as a frame holds, and at least one)
+                let (mut n, mut bytes) = (1, 4 + g.0[0].0.len());
+                while n < g.0.len() && bytes + 4 + g.0[n].0.len() <= MAX_FRAME_BYTES - 1024 {
+                    bytes += 4 + g.0[n].0.len();
+                    n += 1;
+                }
+                g.0.drain(..n).collect()
+            };
+            // (the connection the node has now: the one this began on may have closed, and the
+            // appends waiting since came over the next)
+            let live = self.conn.lock().clone().filter(|x| !x.is_closed());
+            let c = live.unwrap_or_else(|| c.clone());
+            let (kind, body) = match &group[..] {
+                [(one, _)] => (Kind::Append, one.clone()),
+                _ => {
+                    let parts: Vec<Bytes> = group.iter().map(|(b, _)| b.clone()).collect();
+                    (Kind::AppendMany, encode_append_many(&parts))
+                }
+            };
+            let t = crate::rpc::deadline(timeout, body.len());
+            let answer = self.timed(&c, kind, body, t).await;
+            // ack i is append i's, and an answer that is not one ack each fails them all (the
+            // model's `ack_per_batch`): each is then retried on its own (`MeshClient::append`)
+            let acks = match (kind, answer) {
+                (Kind::Append, a) => a.map(|f| vec![f]),
+                (_, a) => a.and_then(RpcClient::answer).and_then(|f| {
+                    let acks = decode_acks(f.body, group.len())?;
+                    Ok(acks
+                        .iter()
+                        .map(|a| Frame::new(Kind::Ack, f.req_id, a.encode()))
+                        .collect())
+                }),
+            };
+            match acks {
+                Ok(acks) => {
+                    for ((_, tx), a) in group.into_iter().zip(acks) {
+                        let _ = tx.send(Ok(a));
+                    }
+                }
+                Err(e) => {
+                    for (_, tx) in group {
+                        let _ = tx.send(Err(anyhow::anyhow!("{e:#}")));
+                    }
+                }
+            }
+        }
     }
 
     /// A request over `c` and its answer as the node gave it, a refusal (`Kind::Error`)
@@ -108,6 +207,23 @@ impl Link {
         crate::rpc::deadline(floor.max(srtt), bytes)
     }
 
+    /// `ask` of an append or a frame of them, its answer's round trip learnt (`answered_in`):
+    /// from when it is sent, not from when an append joined the queue for its frame.
+    async fn timed(
+        &self,
+        c: &Arc<RpcClient>,
+        kind: Kind,
+        body: Bytes,
+        t: Duration,
+    ) -> Result<Frame> {
+        let sent = crate::clock::now();
+        let r = self.ask(c, kind, body, t).await;
+        if r.is_ok() {
+            self.answered_in(crate::clock::now() - sent);
+        }
+        r
+    }
+
     /// An append answered in `rtt` (`hedge`): an average that moves an eighth of the way.
     fn answered_in(&self, rtt: Duration) {
         let us = rtt.as_micros() as u64;
@@ -117,16 +233,16 @@ impl Link {
     }
 }
 
-/// A new connection to the node at `addr`, past its hello.
-async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClient>> {
+/// A new connection to the node at `addr`, past its hello, and the protocol its answer says.
+async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<(Arc<RpcClient>, u32)> {
     let c = crate::transport::connect(addr, timeout).await?;
     let hello = Hello {
         token: token.into(),
         node_id: None,
     };
     let hello = Bytes::from(serde_json::to_vec(&hello)?);
-    c.call(Kind::Hello, hello, timeout).await?;
-    Ok(Arc::new(c))
+    let speaks = c.call(Kind::Hello, hello, timeout).await?;
+    Ok((Arc::new(c), peer_protocol(&speaks.body)))
 }
 
 /// One attempt of an append at a node (`MeshClient::append`): Err if it was not sent (the
@@ -138,17 +254,13 @@ async fn attempt(
     token: String,
     timeout: Duration,
     body: Bytes,
+    window: usize,
 ) -> std::result::Result<Result<Frame>, String> {
     let c = link
         .conn(&token, timeout, true)
         .await
         .map_err(|e| e.to_string())?;
-    let t = crate::rpc::deadline(timeout, body.len());
-    let sent = crate::clock::now();
-    let r = link.ask(&c, Kind::Append, body, t).await;
-    if r.is_ok() {
-        link.answered_in(crate::clock::now() - sent);
-    }
+    let r = link.append(&c, body, window, timeout).await;
     Ok(r.and_then(RpcClient::answer))
 }
 
@@ -165,6 +277,10 @@ pub struct MeshClient {
     /// An append not answered within this, or four times its node's round trip if longer, is
     /// sent to the next node too (`append`).
     pub hedge_after: Duration,
+    /// `Kind::AppendMany` frames a node may have unanswered: the appends waiting for it
+    /// meanwhile go together in the next (`Link::append`). 0: each append alone, as an
+    /// `Append`, as to a node whose hello says no protocol.
+    pub append_window: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +299,7 @@ impl MeshClient {
             rpc_timeout: Duration::from_millis(1500),
             append_deadline: Duration::from_secs(30),
             hedge_after: Duration::from_millis(25),
+            append_window: 8,
         }))
     }
 
@@ -298,7 +415,9 @@ impl MeshClient {
     /// A new connection to node `i`, past its hello.
     async fn dial(&self, i: usize) -> Result<Arc<RpcClient>> {
         let addr = self.links.read()[i].addr.clone();
-        dial(&addr, &self.token, self.rpc_timeout).await
+        dial(&addr, &self.token, self.rpc_timeout)
+            .await
+            .map(|(c, _)| c)
     }
 
     /// The connection to node `i` (`Link::conn`).
@@ -398,7 +517,8 @@ impl MeshClient {
                         continue;
                     }
                     hedge = Some(now + link.hedge(self.hedge_after, body.len()));
-                    let a = attempt(link, self.token.clone(), self.rpc_timeout, body.clone());
+                    let (token, t, w) = (self.token.clone(), self.rpc_timeout, self.append_window);
+                    let a = attempt(link, token, t, body.clone(), w);
                     let a = tokio::spawn(a);
                     flying.push(async move { (i, a.await) });
                     busy.push(i);
@@ -1493,6 +1613,240 @@ mod props {
             let mut each = asked.clone();
             each.sort_unstable();
             prop_assert_eq!(each, (0..n).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// The client's side of `Kind::AppendMany` (crates/models/src/append_many.rs) against a
+/// scripted node over TCP.
+#[cfg(test)]
+mod model_append_many {
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        None,
+        /// The first frame of several appends: one of them answered `Unknown`.
+        Unknown,
+        /// The first frame of several appends: one ack too few.
+        Short,
+        /// The first frame of several appends: the connection closed, unanswered.
+        Close,
+    }
+
+    /// The frames a node was sent: each its kind and appends.
+    type Seen = Arc<parking_lot::Mutex<Vec<(Kind, Vec<Bytes>)>>>;
+
+    /// A node that answers a hello with `protocol` (an empty body for 0), and every append
+    /// with an ack naming its own batch (`Ack::crc`), once `open` is set; the frames it was sent,
+    /// each its kind and appends, and the most it held unanswered on a connection at once.
+    async fn node(
+        protocol: u32,
+        fault: Fault,
+        open: Arc<AtomicBool>,
+        delay: Duration,
+    ) -> (Addr, Seen, Arc<AtomicUsize>) {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let seen: Seen = Arc::default();
+        let (frames, faulted) = (seen.clone(), Arc::new(AtomicBool::new(false)));
+        let most = Arc::new(AtomicUsize::new(0));
+        let most2 = most.clone();
+        tokio::spawn(async move {
+            loop {
+                let (c, _) = l.accept().await.unwrap();
+                let (mut r, w) = c.into_split();
+                let w = Arc::new(tokio::sync::Mutex::new(w));
+                let (frames, faulted, open) = (frames.clone(), faulted.clone(), open.clone());
+                let (most, out) = (most2.clone(), Arc::new(AtomicUsize::new(0)));
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
+                        let parts = match f.kind {
+                            Kind::Hello => {
+                                let body = match protocol {
+                                    0 => Bytes::new(),
+                                    p => Bytes::copy_from_slice(&p.to_le_bytes()),
+                                };
+                                let mut out = bytes::BytesMut::new();
+                                Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
+                                w.lock().await.write_all(&out).await.unwrap();
+                                continue;
+                            }
+                            Kind::Append => vec![f.body.clone()],
+                            _ => decode_append_many(f.body.clone()).unwrap(),
+                        };
+                        frames.lock().push((f.kind, parts.clone()));
+                        let held = out.fetch_add(1, Ordering::Relaxed) + 1;
+                        most.fetch_max(held, Ordering::Relaxed);
+                        let fault = match f.kind == Kind::AppendMany
+                            && !faulted.swap(true, Ordering::Relaxed)
+                        {
+                            true => fault,
+                            false => Fault::None,
+                        };
+                        if let Fault::Close = fault {
+                            return;
+                        }
+                        let (w, open, out) = (w.clone(), open.clone(), out.clone());
+                        tokio::spawn(async move {
+                            while !open.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            tokio::time::sleep(delay).await;
+                            let mut acks: Vec<Ack> = (parts.iter().enumerate())
+                                .map(|(i, p)| Ack {
+                                    status: match (fault, i) {
+                                        (Fault::Unknown, 0) => AckStatus::Unknown,
+                                        _ => AckStatus::Ok,
+                                    },
+                                    copies: 1,
+                                    nodes: 1,
+                                    crc: batch_crc(&decode_append(p.clone()).unwrap().1),
+                                })
+                                .collect();
+                            if let Fault::Short = fault {
+                                acks.pop();
+                            }
+                            let body = match f.kind {
+                                Kind::Append => acks[0].encode(),
+                                _ => encode_acks(&acks),
+                            };
+                            // (no longer unanswered once its answer is on the way)
+                            out.fetch_sub(1, Ordering::Relaxed);
+                            let mut bytes = bytes::BytesMut::new();
+                            Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut bytes);
+                            let _ = w.lock().await.write_all(&bytes).await;
+                        });
+                    }
+                });
+            }
+        });
+        (addr, seen, most)
+    }
+
+    /// Why: an append is sent to the next node too once its node has not answered within four
+    /// of its round trips (#371, `Link::hedge`). An append's wait in the queue for a frame is not
+    /// the node's round trip: counted in, it grew the hedge delay with the load, past a second on
+    /// a busy runner, and an append to a node that froze waited that long (`features/mesh.feature`,
+    /// a node frozen under 8 producers). A node that answers every frame in 50 ms, sent 20 appends
+    /// at once through a window of one (one frame of one, then one of 19 that waited for it), is
+    /// learnt to answer in about 50 ms, not the 100 ms the waiting appends took.
+    #[test]
+    fn a_link_s_round_trip_is_its_frames_not_an_append_s_wait_for_one() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let open = Arc::new(AtomicBool::new(true));
+            let (addr, seen, _) =
+                node(PEER_PROTOCOL, Fault::None, open, Duration::from_millis(50)).await;
+            let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
+            let c = Arc::get_mut(&mut client).unwrap();
+            (c.append_window, c.hedge_after) = (1, Duration::from_secs(5));
+            // (the connection first, so that the 20 meet in the queue)
+            let b = batch(99);
+            let first = tokio::time::timeout(Duration::from_secs(30), client.append(0, &b, 1));
+            first.await.expect("the append was answered").unwrap();
+            let appends: Vec<_> = (0..20)
+                .map(|i| {
+                    let client = client.clone();
+                    tokio::spawn(async move { client.append(0, &batch(i), 1).await })
+                })
+                .collect();
+            for a in appends {
+                // (an append left waiting fails the test, not hangs it)
+                let a = tokio::time::timeout(Duration::from_secs(30), a).await;
+                a.expect("the append was answered").unwrap().unwrap();
+            }
+            assert!(seen.lock().len() < 21, "the appends went together");
+            let srtt = client.links.read()[0].srtt_us.load(Ordering::Relaxed);
+            assert!((50_000..75_000).contains(&srtt), "{srtt} µs");
+        });
+    }
+
+    fn batch(i: usize) -> Bytes {
+        let log = LogId {
+            stream: format!("s{i}"),
+            writer: "w".into(),
+            epoch: 1,
+        };
+        Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Why: the client puts every append waiting for a node in one frame, at most
+        /// `append_window` frames unanswered, and settles each from its own ack (the model's
+        /// `ack_per_batch`). A client that matched an ack to another append, or took a short
+        /// answer or a closed connection for acks, would acknowledge an append the node never
+        /// stored; one that sent the kind to a node of a version before it would have the
+        /// connection closed under every request on it. Each append is acknowledged with the ack
+        /// naming its own batch; a node never holds more than `window` of a connection's frames
+        /// unanswered, a frame of one is an `Append`, and with no fault fewer frames than appends
+        /// go (those waiting went together); a frame whose answer is
+        /// `Unknown` for an append, short or never comes has each of its appends retried; a node
+        /// whose hello says no protocol is sent an `Append` each.
+        #[test]
+        fn each_append_gets_its_own_ack_and_those_waiting_go_together(
+            protocol in prop::sample::select(vec![0, PEER_PROTOCOL]),
+            window in 1usize..4,
+            n in 1usize..10,
+            fault in prop::sample::select(vec![Fault::None, Fault::Unknown, Fault::Short, Fault::Close]),
+        ) {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                let open = Arc::new(AtomicBool::new(false));
+                let (addr, seen, most) = node(protocol, fault, open.clone(), Duration::ZERO).await;
+                let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
+                let c = Arc::get_mut(&mut client).unwrap();
+                // (no fault here waits a timeout: a held frame must not time out before its answer)
+                (c.append_window, c.rpc_timeout) = (window, Duration::from_secs(5));
+                let appends: Vec<_> = (0..n)
+                    .map(|i| {
+                        let client = client.clone();
+                        tokio::spawn(async move { client.append(0, &batch(i), 1).await })
+                    })
+                    .collect();
+                // (an append left waiting fails the test, not hangs it)
+                let deadline = crate::clock::now() + Duration::from_secs(5);
+                // (the appends meet in the coalescer while the node holds its first frames)
+                while seen.lock().is_empty() {
+                    prop_assert!(crate::clock::now() < deadline, "no frame was sent");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                open.store(true, Ordering::Relaxed);
+                for (i, a) in appends.into_iter().enumerate() {
+                    let r = tokio::time::timeout_at(deadline, a).await;
+                    prop_assert!(r.is_ok(), "append {} was not answered", i);
+                    let r = r.unwrap().unwrap().unwrap();
+                    prop_assert!(r.ack.confirms(batch_crc(&batch(i)), 0), "{:?}", r.ack);
+                }
+                let seen = seen.lock().clone();
+                for (k, parts) in &seen {
+                    prop_assert_eq!(*k == Kind::Append, parts.len() == 1, "{:?}", k);
+                }
+                if protocol == 0 {
+                    prop_assert!(seen.iter().all(|(k, _)| *k == Kind::Append));
+                } else {
+                    let most = most.load(Ordering::Relaxed);
+                    prop_assert!(most <= window, "{} frames unanswered, window {}", most, window);
+                    // (two or more wait for the window: they go together)
+                    if matches!(fault, Fault::None) && n >= window + 2 {
+                        prop_assert!(seen.len() < n, "{} frames for {} appends", seen.len(), n);
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
 }

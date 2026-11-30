@@ -24,6 +24,8 @@ type golden struct {
 	PCB2Dropped string            `json:"pcb2_dropped"`
 	PCZ2Dropped string            `json:"pcz2_dropped"`
 	AppendFrame string            `json:"append_frame"`
+	AppendMany  string            `json:"append_many_frame"`
+	AppendAcks  string            `json:"append_many_acks"`
 	Hello       string            `json:"hello"`
 	Controls    map[string]string `json:"controls"`
 	Responses   map[string]string `json:"responses"`
@@ -188,6 +190,17 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	frame := encodeFrame(kindAppend, 7, encodeAppend(2, unhex(t, g.PCB2)))
 	if !bytes.Equal(frame, unhex(t, g.AppendFrame)) {
 		t.Errorf("append frame\n got %x\nwant %s", frame, g.AppendFrame)
+	}
+	appends := [][]byte{encodeAppend(2, unhex(t, g.PCB2)), encodeAppend(1, unhex(t, g.PCZ2))}
+	if many := encodeFrame(kindAppendMany, 8, encodeAppendMany(appends)); !bytes.Equal(many, unhex(t, g.AppendMany)) {
+		t.Errorf("append many frame\n got %x\nwant %s", many, g.AppendMany)
+	}
+	acks, err := decodeAcks(unhex(t, g.AppendAcks), 2)
+	if err != nil || acks[0][0] != 0 || acks[0][1] != 2 || acks[1][0] != 3 || acks[1][1] != 1 {
+		t.Errorf("acks: %x %v", acks, err)
+	}
+	if _, err := decodeAcks(unhex(t, g.AppendAcks), 3); err == nil {
+		t.Error("acks for 3 appends taken from 2")
 	}
 	cur := wireCursor{{"producer-a", 7, 3}, {"b", 1, 0}}
 	u32 := func(v uint32) *uint32 { return &v }

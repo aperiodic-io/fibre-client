@@ -162,6 +162,15 @@ impl Client {
         Ok(())
     }
 
+    /// How many frames of appends (`AppendMany`) a node may have unanswered, where `connect`
+    /// gives 8: the appends waiting for it meanwhile go together in the next. 0 sends each
+    /// alone, as a node of a version before it is sent them.
+    pub fn set_append_window(&mut self, window: usize) -> Result<()> {
+        let mc = Arc::get_mut(&mut self.mc).context("a client in use is shared")?;
+        mc.append_window = window;
+        Ok(())
+    }
+
     /// The node a stream's clients try first.
     fn preferred(&self, stream: &str) -> usize {
         (xxhash_rust::xxh3::xxh3_64(stream.as_bytes()) % self.mc.node_count() as u64) as usize
@@ -1284,6 +1293,19 @@ impl Consumer {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: an application sizes the frames of appends its nodes take (`MeshClient::
+    /// append_window`), or turns them off with 0; a window set on a client in use would race
+    /// its appends, and is refused.
+    #[test]
+    fn the_append_window_is_set_on_a_client_not_yet_shared() {
+        let mut c = Client::connect(&["tcp://127.0.0.1:1"], "t").unwrap();
+        assert_eq!(c.mesh().append_window, 8);
+        c.set_append_window(0).unwrap();
+        assert_eq!(c.mesh().append_window, 0);
+        let _shared = c.mc.clone();
+        assert!(c.set_append_window(2).is_err());
+    }
 
     /// Why: a feed of several streams opens as a tail does (`Client::subscribe_many`): on the
     /// first stream's preferred node, and on the next when that one is not up; with none up,
