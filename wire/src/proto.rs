@@ -1059,6 +1059,11 @@ pub enum Control {
         /// of a release before it sends (none), reads JSON.
         #[serde(default)]
         format: u8,
+        /// This boot of the asker (its `Inventory::incarnation`): a log it acknowledged whole
+        /// by replicate in this boot is left out (RepairSkip). 0, as a node of a release
+        /// before it sends, has acknowledged nothing.
+        #[serde(default)]
+        asker: u64,
     },
     /// An owner of the stream taking over at `epoch` asks this node for its copy
     /// (`owned::Copy::promise`): answered as `ControlResp::Copy`, the node fenced at the epoch.
@@ -1807,6 +1812,7 @@ mod props {
             max: 1,
             incarnation: 0,
             format,
+            asker: 0,
         };
         let inv = Inventory {
             incarnation: 1,
