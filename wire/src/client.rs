@@ -17,10 +17,27 @@ fn turn(start: usize, i: usize, n: usize) -> usize {
     (start + i) % n
 }
 
-/// A node the client reaches: its address and the connection to it.
+/// A node the client reaches: its address and the connection to it, dialled by one request
+/// at a time, and left alone for a moment once it fails (as a node's peer, `node/peer.rs`).
 struct Link {
     addr: Addr,
-    conn: tokio::sync::Mutex<Option<Arc<RpcClient>>>,
+    conn: parking_lot::Mutex<Option<Arc<RpcClient>>>,
+    connecting: tokio::sync::Mutex<()>,
+    down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+}
+
+/// How long a node that failed is not asked (`Link::down_until`).
+const DOWN: Duration = Duration::from_millis(250);
+
+impl Link {
+    fn new(addr: Addr) -> Arc<Link> {
+        Arc::new(Link {
+            addr,
+            conn: Default::default(),
+            connecting: Default::default(),
+            down_until: Default::default(),
+        })
+    }
 }
 
 pub struct MeshClient {
@@ -45,14 +62,8 @@ pub struct Receipt {
 impl MeshClient {
     pub fn new(nodes: Vec<Addr>, token: String) -> Result<Arc<MeshClient>> {
         anyhow::ensure!(!nodes.is_empty(), "no nodes");
-        let link = |addr| {
-            Arc::new(Link {
-                addr,
-                conn: Default::default(),
-            })
-        };
         Ok(Arc::new(MeshClient {
-            links: parking_lot::RwLock::new(nodes.into_iter().map(link).collect()),
+            links: parking_lot::RwLock::new(nodes.into_iter().map(Link::new).collect()),
             token,
             rpc_timeout: Duration::from_millis(1500),
             append_deadline: Duration::from_secs(30),
@@ -68,10 +79,7 @@ impl MeshClient {
         let mut links = self.links.write();
         let at = links.iter().position(|l| l.addr == addr);
         at.unwrap_or_else(|| {
-            links.push(Arc::new(Link {
-                addr,
-                conn: Default::default(),
-            }));
+            links.push(Link::new(addr));
             links.len() - 1
         })
     }
@@ -179,30 +187,51 @@ impl MeshClient {
 
     async fn link(&self, i: usize) -> Result<Arc<RpcClient>> {
         let link = self.links.read()[i].clone();
-        let mut g = link.conn.lock().await;
-        if let Some(c) = g.as_ref()
-            && !c.is_closed()
-        {
-            return Ok(c.clone());
+        let live = || link.conn.lock().clone().filter(|c| !c.is_closed());
+        if let Some(c) = live() {
+            return Ok(c);
         }
-        let c = self.dial(i).await?;
-        *g = Some(c.clone());
-        Ok(c)
+        let _g = link.connecting.lock().await;
+        if let Some(c) = live() {
+            return Ok(c);
+        }
+        let dialled = self.dial(i).await;
+        match &dialled {
+            Ok(c) => {
+                *link.conn.lock() = Some(c.clone());
+                *link.down_until.lock() = None;
+            }
+            Err(_) => *link.down_until.lock() = Some(crate::clock::now() + DOWN),
+        }
+        dialled
+    }
+
+    /// Whether a request that may go to any node passes node `i` over: it failed a moment
+    /// ago (`DOWN`), or since then another request dials it. A frozen node takes the dial and
+    /// answers nothing, and requests queued behind one dial after another would each wait a
+    /// timeout per request before it (#236).
+    fn passed_over(&self, i: usize) -> bool {
+        let link = self.links.read()[i].clone();
+        let failed = *link.down_until.lock();
+        failed.is_some_and(|t| crate::clock::now() < t || link.connecting.try_lock().is_err())
     }
 
     /// A request to one node and its answer as the node gave it, a refusal (`Kind::Error`)
     /// included: for a caller that passes the answer on (`gateway`). An error is a node that
-    /// did not answer.
+    /// did not answer: its connection is dropped if it closed or nothing came over it for the
+    /// whole timeout (a frozen node), and the node is marked down (`passed_over`).
     pub async fn raw(&self, node: usize, kind: Kind, body: Bytes) -> Result<Frame> {
         let c = self.link(node).await?;
         // (a request's bytes: an answer's size is not known here)
         let t = crate::rpc::deadline(self.rpc_timeout, body.len());
+        let heard = c.heard();
         let r = c.raw(kind, body, t).await;
-        if r.is_err() {
+        if r.is_err() && (c.is_closed() || c.heard() == heard) {
             let link = self.links.read()[node].clone();
-            let mut g = link.conn.lock().await;
+            let mut g = link.conn.lock();
             if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, &c)) {
                 *g = None;
+                *link.down_until.lock() = Some(crate::clock::now() + DOWN);
             }
         }
         r
@@ -222,19 +251,7 @@ impl MeshClient {
     }
 
     pub async fn call(&self, node: usize, kind: Kind, body: Bytes) -> Result<Frame> {
-        let c = self.link(node).await?;
-        // (a request's bytes: an answer's size is not known here)
-        let t = crate::rpc::deadline(self.rpc_timeout, body.len());
-        let r = c.call(kind, body, t).await;
-        if r.is_err() {
-            // Drop the link on any failure so a hung connection is not reused.
-            let link = self.links.read()[node].clone();
-            let mut g = link.conn.lock().await;
-            if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, &c)) {
-                *g = None;
-            }
-        }
-        r
+        RpcClient::answer(self.raw(node, kind, body).await?)
     }
 
     pub async fn control(&self, node: usize, c: &Control) -> Result<ControlResp> {
@@ -261,11 +278,16 @@ impl MeshClient {
         loop {
             attempts += 1;
             // (a node that cannot be reached was not sent the batch)
-            let sent = match self.link(node).await {
-                Ok(_) => Some(self.call(node, Kind::Append, body.clone()).await),
-                Err(e) => {
-                    last_err = e.to_string();
-                    None
+            let sent = if self.passed_over(node) {
+                last_err = format!("node {node} marked down");
+                None
+            } else {
+                match self.link(node).await {
+                    Ok(_) => Some(self.call(node, Kind::Append, body.clone()).await),
+                    Err(e) => {
+                        last_err = e.to_string();
+                        None
+                    }
                 }
             };
             match sent.map(|f| f.and_then(|f| crate::proto::parse_frame_ack(&f))) {
@@ -653,6 +675,7 @@ impl Writer {
 mod props {
     use super::*;
     use proptest::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// A subscription fed by hand (`accept`), on a connection nothing comes over.
     fn subscription(from_start: bool) -> Subscription {
@@ -803,6 +826,138 @@ mod props {
             took >= Duration::from_millis(300),
             "retried until its deadline: {took:?}"
         );
+    }
+
+    /// A node frozen (SIGSTOP): the kernel takes its connections, nothing ever answers.
+    fn frozen() -> Addr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        std::mem::forget(l); // (never accepted: the backlog completes the handshakes)
+        addr
+    }
+
+    /// A node that acknowledges every frame while `silent` is unset, and counts the
+    /// connections it takes.
+    async fn acking_until(silent: Arc<AtomicBool>, accepts: Arc<AtomicUsize>) -> Addr {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                accepts.fetch_add(1, Ordering::Relaxed);
+                let silent = silent.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        if silent.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let ack = Ack {
+                            status: AckStatus::Ok,
+                            copies: 1,
+                            nodes: 2,
+                            crc: 0,
+                        };
+                        let mut out = bytes::BytesMut::new();
+                        Frame::new(Kind::Ack, f.req_id, ack.encode()).encode_into(&mut out);
+                        c.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// A node that acknowledges every append.
+    async fn acking() -> Addr {
+        acking_until(Default::default(), Default::default()).await
+    }
+
+    /// Why: a node the client learns of (`nodes_of`) is added once, and every node keeps its
+    /// index: a request names the node by it.
+    #[test]
+    fn a_node_the_client_learns_of_is_added_once_and_keeps_its_index() {
+        let addr = |p: u16| -> Addr { format!("tcp://127.0.0.1:{p}").parse().unwrap() };
+        let client = MeshClient::new(vec![addr(1), addr(2)], String::new()).unwrap();
+        assert_eq!(client.node_at(addr(2)), 1);
+        assert_eq!(client.node_at(addr(3)), 2);
+        assert_eq!(client.node_at(addr(3)), 2);
+        assert_eq!(client.node_count(), 3);
+    }
+
+    /// Why: appends to a node go over one connection while it answers; once it goes silent
+    /// (frozen after its hello) the append that finds out waits one timeout and fails over,
+    /// and the next one passes the node over rather than wait on its silent connection.
+    #[test]
+    fn a_node_that_goes_silent_is_passed_over_after_one_timeout() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (silent, accepts) = (Arc::new(AtomicBool::new(false)), Arc::default());
+            let first = acking_until(silent.clone(), Arc::clone(&accepts)).await;
+            let mut client = MeshClient::new(vec![first, acking().await], String::new()).unwrap();
+            let t = Duration::from_millis(300);
+            Arc::get_mut(&mut client).unwrap().rpc_timeout = t;
+            let b = batch(0, 0, 1).bytes;
+            for _ in 0..3 {
+                assert_eq!(client.append(0, &b, 1).await.unwrap().node, 0);
+            }
+            assert_eq!(accepts.load(Ordering::Relaxed), 1, "one connection");
+            silent.store(true, Ordering::Relaxed);
+            let start = crate::clock::now();
+            assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
+            let took = crate::clock::now() - start;
+            assert!(took >= t, "the silent node answered: {took:?}");
+            let start = crate::clock::now();
+            assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
+            let took = crate::clock::now() - start;
+            assert!(took < t / 2, "the silent node was tried again: {took:?}");
+        });
+    }
+
+    /// Why: a node frozen, killed or cut off costs the appends sent to it before the client
+    /// knew one timeout each, then fail over; the appends after go to the next node, not
+    /// one after another through a dial of the frozen node each (issue #236: every append
+    /// that started at the frozen node waited its whole fault). A request for that node
+    /// alone is still sent to it (a node just restarted answers it).
+    #[test]
+    fn a_frozen_node_costs_an_append_at_most_a_dial_and_the_next_ones_nothing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut client =
+                MeshClient::new(vec![frozen(), acking().await], String::new()).unwrap();
+            let t = Duration::from_millis(300);
+            Arc::get_mut(&mut client).unwrap().rpc_timeout = t;
+            let b = batch(0, 0, 1).bytes;
+            // the first finds the node frozen
+            let r = client.append(0, &b, 1).await.unwrap();
+            assert_eq!(r.node, 1, "failed over");
+            // the next ones, all at once: none waits for another's dial of the frozen node
+            let start = crate::clock::now();
+            let all = (0..16).map(|_| client.append(0, &b, 1));
+            for r in futures::future::join_all(all).await {
+                assert_eq!(r.unwrap().node, 1);
+            }
+            let took = crate::clock::now() - start;
+            assert!(took < 3 * t, "16 appends took {took:?}");
+            // and one after them does not try it again
+            let start = crate::clock::now();
+            client.append(0, &b, 1).await.unwrap();
+            let took = crate::clock::now() - start;
+            assert!(took < t / 2, "the frozen node was tried again: {took:?}");
+            // a request for that node itself still goes to it
+            let start = crate::clock::now();
+            client
+                .call(0, Kind::Control, Bytes::new())
+                .await
+                .unwrap_err();
+            let took = crate::clock::now() - start;
+            assert!(took >= t, "not sent to the node it names: {took:?}");
+        });
     }
 
     fn delivered(s: &mut Subscription) -> Vec<(String, u64, u64)> {

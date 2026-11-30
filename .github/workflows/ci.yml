@@ -9,7 +9,7 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-  PRECOG_IMAGE: ghcr.io/aperiodic-io/precog:sha-03756197315ebbb92605d851d208b341ddc78b7a
+  PRECOG_IMAGE: ghcr.io/aperiodic-io/precog:sha-d6532aa8344c068200317cbf0b66ffcf0a3692a6
 jobs:
   rust:
     runs-on: ubuntu-latest
