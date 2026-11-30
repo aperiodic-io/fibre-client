@@ -18,6 +18,11 @@ gateway over HTTP, with the event codec in `codec/`):
 Both clients speak the protocol of the Precog commit in `testkit::IMAGE`, and their tests run
 against nodes of that commit's published image, `ghcr.io/aperiodic-io/precog:sha-<commit>`.
 
+**Upgrade the nodes first.** A client may send requests a node older than its `testkit::IMAGE`
+refuses: a reader of a client synced from precog `a35a244` or later folds a writer's epochs with
+`ends`, which a node from before precog #133 rejects. Upgrade the nodes before the readers take
+the new client.
+
 ## Rust
 
 ```toml
