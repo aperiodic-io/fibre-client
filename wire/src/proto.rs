@@ -818,12 +818,16 @@ pub fn parse_frame_ack(f: &Frame) -> Result<Ack> {
 /// Storage key of a writer log: `u16 len | stream | u16 len | writer | u64 epoch`.
 pub fn encode_log_key(log: &LogId) -> Vec<u8> {
     let mut v = Vec::with_capacity(12 + log.stream.len() + log.writer.len());
+    put_log_key(&mut v, log);
+    v
+}
+
+fn put_log_key(v: &mut Vec<u8>, log: &LogId) {
     v.extend_from_slice(&(log.stream.len() as u16).to_le_bytes());
     v.extend_from_slice(log.stream.as_bytes());
     v.extend_from_slice(&(log.writer.len() as u16).to_le_bytes());
     v.extend_from_slice(log.writer.as_bytes());
     v.extend_from_slice(&log.epoch.to_le_bytes());
-    v
 }
 
 /// The key of a record that replaces a conflicting batch under the same identity (a node that
@@ -1051,6 +1055,10 @@ pub enum Control {
         from: u64,
         max: u32,
         incarnation: u64,
+        /// The binary format of the answer the asker reads (`INVENTORY_FORMAT`): 0, as a node
+        /// of a release before it sends (none), reads JSON.
+        #[serde(default)]
+        format: u8,
     },
     /// An owner of the stream taking over at `epoch` asks this node for its copy
     /// (`owned::Copy::promise`): answered as `ControlResp::Copy`, the node fenced at the epoch.
@@ -1281,8 +1289,14 @@ impl ControlResp {
 /// epoch it fences below.
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
+/// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
+/// asks for by the request's `format`. A peer that does not (a release before it) is answered in
+/// JSON, which `Inventory::decode` reads too.
+pub const INVENTORY_FORMAT: u8 = 1;
+const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
+
 /// An answer to `Control::Inventory`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
     /// This boot of the node.
     pub incarnation: u64,
@@ -1290,6 +1304,85 @@ pub struct Inventory {
     pub next: u64,
     pub end: u64,
     pub logs: Vec<Frontier>,
+}
+
+impl Control {
+    /// Whether the answer goes in binary: an inventory whose asker reads `INVENTORY_FORMAT`.
+    pub fn binary_answer(&self) -> bool {
+        matches!(self, Control::Inventory { format, .. } if *format >= INVENTORY_FORMAT)
+    }
+}
+
+impl ControlResp {
+    /// The answer's body: an inventory in binary if `binary` (`Control::binary_answer`), else JSON.
+    pub fn encode(&self, binary: bool) -> serde_json::Result<Vec<u8>> {
+        match self {
+            ControlResp::Inventory(inv) if binary => Ok(inv.encode()),
+            r => serde_json::to_vec(r),
+        }
+    }
+}
+
+impl Inventory {
+    /// `"PCI" | u8 INVENTORY_FORMAT | u64 incarnation | u64 next | u64 end | u32 n |
+    /// n × (log key | u64 contiguous | u64 high)`, little-endian, the log key
+    /// `encode_log_key`'s.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(32 + 64 * self.logs.len());
+        v.extend_from_slice(INVENTORY_MAGIC);
+        v.push(INVENTORY_FORMAT);
+        for x in [self.incarnation, self.next, self.end] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v.extend_from_slice(&(self.logs.len() as u32).to_le_bytes());
+        for f in &self.logs {
+            put_log_key(&mut v, &f.log);
+            v.extend_from_slice(&f.contiguous.to_le_bytes());
+            v.extend_from_slice(&f.high.to_le_bytes());
+        }
+        v
+    }
+
+    /// An answer in either format: binary of `INVENTORY_FORMAT` (another version is refused),
+    /// or JSON `ControlResp::Inventory`.
+    pub fn decode(b: &[u8]) -> Result<Inventory> {
+        let Some(mut c) = b.strip_prefix(INVENTORY_MAGIC) else {
+            return Ok(serde_json::from_slice(b)?);
+        };
+        let v = c.first().copied();
+        ensure!(
+            v == Some(INVENTORY_FORMAT),
+            "an inventory of format {v:?}: this node reads {INVENTORY_FORMAT}"
+        );
+        ensure!(c.len() >= 29, "truncated inventory");
+        c.advance(1);
+        let (incarnation, next, end) = (c.get_u64_le(), c.get_u64_le(), c.get_u64_le());
+        let n = c.get_u32_le() as usize;
+        // (a frontier is 30 bytes at the least: a claimed count allocates no more than that)
+        let mut logs = Vec::with_capacity(n.min(c.len() / 30));
+        for _ in 0..n {
+            let (stream, writer) = (take_str(&mut c)?, take_str(&mut c)?);
+            ensure!(c.len() >= 24, "truncated inventory");
+            let log = LogId {
+                stream,
+                writer,
+                epoch: c.get_u64_le(),
+            };
+            let (contiguous, high) = (c.get_u64_le(), c.get_u64_le());
+            logs.push(Frontier {
+                log,
+                contiguous,
+                high,
+            });
+        }
+        ensure!(c.is_empty(), "bytes after an inventory");
+        Ok(Inventory {
+            incarnation,
+            next,
+            end,
+            logs,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1611,6 +1704,66 @@ mod props {
     use super::*;
     use proptest::prelude::*;
 
+    fn inventory() -> impl Strategy<Value = Inventory> {
+        let log = ("[a-z/]{1,20}", "[_a-z]{1,20}", any::<u64>());
+        let log = log.prop_map(|(stream, writer, epoch)| LogId {
+            stream,
+            writer,
+            epoch,
+        });
+        let frontier =
+            (log, any::<u64>(), any::<u64>()).prop_map(|(log, contiguous, high)| Frontier {
+                log,
+                contiguous,
+                high,
+            });
+        let logs = prop::collection::vec(frontier, 0..6);
+        (any::<u64>(), any::<u64>(), any::<u64>(), logs).prop_map(
+            |(incarnation, next, end, logs)| Inventory {
+                incarnation,
+                next,
+                end,
+                logs,
+            },
+        )
+    }
+
+    proptest! {
+        /// Why: repair fetches what a peer's inventory says it holds and this node lacks, and
+        /// moves its place in the peer's log to the answer's `next`. An answer misread names
+        /// other logs or sequences (a batch never fetched, or one fetched that is not there)
+        /// or skips LSNs. Either format reads back what was written (JSON from a peer of a
+        /// release before the binary one); cut short, with bytes after it, or of another
+        /// version it is refused; a damaged byte is refused or read as exactly the bytes it
+        /// now is (no byte read twice or skipped); any bytes never panic.
+        #[test]
+        fn an_inventory_reads_back_in_either_format_and_damage_is_refused_or_read_as_it_is(
+            inv in inventory(),
+            cut in any::<prop::sample::Index>(),
+            at in any::<prop::sample::Index>(),
+            flip in 1u8..,
+            junk in prop::collection::vec(any::<u8>(), 0..80),
+        ) {
+            let b = inv.encode();
+            prop_assert_eq!(&Inventory::decode(&b).unwrap(), &inv);
+            let json = serde_json::to_vec(&ControlResp::Inventory(inv.clone())).unwrap();
+            prop_assert_eq!(&Inventory::decode(&json).unwrap(), &inv);
+            prop_assert!(Inventory::decode(&b[..cut.index(b.len())]).is_err());
+            prop_assert!(Inventory::decode(&[&b[..], &[0]].concat()).is_err());
+            let mut v = b.clone();
+            v[3] = INVENTORY_FORMAT + 1;
+            let e = Inventory::decode(&v).unwrap_err().to_string();
+            prop_assert!(e.contains("format"), "{}", e);
+            let mut d = b.clone();
+            d[at.index(b.len())] ^= flip;
+            if let Ok(read) = Inventory::decode(&d) {
+                prop_assert_eq!(read.encode(), d);
+            }
+            let _ = Inventory::decode(&[&b[..4], &junk[..]].concat());
+            let _ = Inventory::decode(&junk);
+        }
+    }
+
     proptest! {
         /// Why: a node refuses a plain append to an owner log by the writer its header names
         /// (`Batch::writer_of`), before it parses the batch: read wrong, a zombie's batch
@@ -1641,6 +1794,44 @@ mod props {
                 out.capacity()
             );
         }
+    }
+
+    #[test]
+    fn an_inventory_is_answered_in_binary_only_to_an_asker_that_reads_it() {
+        // Why: a node of a release before the binary format sends no `format` and reads only
+        // JSON; answered in binary, its repair stops for the rollout. One that asks for binary
+        // gets it (the JSON costs more than all other control traffic at 50k streams), and an
+        // answer of another kind stays JSON whatever was asked.
+        let ask = |format| Control::Inventory {
+            from: 0,
+            max: 1,
+            incarnation: 0,
+            format,
+        };
+        let inv = Inventory {
+            incarnation: 1,
+            next: 2,
+            end: 3,
+            logs: vec![],
+        };
+        let answer = ControlResp::Inventory(inv.clone());
+        let old: Control =
+            serde_json::from_str(r#"{"op":"inventory","from":0,"max":1,"incarnation":0}"#).unwrap();
+        for (c, binary) in [
+            (ask(INVENTORY_FORMAT), true),
+            (ask(0), false),
+            (old, false),
+            (Control::Status, false),
+        ] {
+            assert_eq!(c.binary_answer(), binary, "{c:?}");
+            let body = answer.encode(binary).unwrap();
+            assert_eq!(body.starts_with(b"PCI"), binary);
+            assert_eq!(Inventory::decode(&body).unwrap(), inv);
+        }
+        assert_eq!(
+            ControlResp::Committed.encode(true).unwrap(),
+            br#"{"op":"committed"}"#
+        );
     }
 
     #[test]
