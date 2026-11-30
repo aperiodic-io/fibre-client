@@ -501,7 +501,11 @@ impl Client {
     /// A live feed of a set of streams (`MeshClient::subscribe_many`, #273), through the first
     /// node that takes it from the first stream's preferred one: one feed for any number of
     /// streams, where `tail`s are one feed each. The node carries the members it does not
-    /// hold. When it ends, open it again with `Many::members`.
+    /// hold. When it ends, open it again with `Many::members`. A feed is live and has no
+    /// position: one opened again starts from its new node's now, so it can miss what was
+    /// written while none was open, and can give again a batch the last one gave, one that
+    /// landed on its new node after it opened (repair bringing a copy there late). Tell such a
+    /// batch by its `BatchId`; read with a consumer for every event once.
     pub async fn subscribe_many(&self, streams: &[String]) -> Result<crate::mesh::Many> {
         let n = self.mc.node_count();
         let first = streams.first().map_or(0, |s| self.preferred(s));

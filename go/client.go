@@ -1046,7 +1046,11 @@ type Follow struct {
 }
 
 // Follow opens a feed of streams on the first node that takes it, from the first stream's
-// preferred one. When it ends (Next's error), open it again with Members.
+// preferred one. When it ends (Next's error), open it again with Members. A feed is live and
+// has no position: one opened again starts from its new node's now, so it can miss what was
+// written while none was open, and can give again an event the last one gave, one that landed
+// on its new node after it opened (repair bringing a copy there late). Tell such an event by
+// its (Stream, Writer, Epoch, Seq); read with a Consumer for every event once.
 func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error) {
 	body, _ := json.Marshal(subscribeMany{Add: streams})
 	first := 0

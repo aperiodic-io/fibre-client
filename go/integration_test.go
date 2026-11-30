@@ -516,7 +516,12 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 	f = open(f.Members())
 	defer f.Close()
 	send("follow.b", "b1")
-	if g := got(f, 1); g["follow.b"] != "b1" {
-		t.Fatalf("got %v", g)
+	// a feed opened again is live from its new node's now: it gives what lands there after it
+	// opened, b0 too if repair brings it there late (1 run in 10, a node of the two copies
+	// killed), and nothing it did not take
+	for g := got(f, 1); g["follow.b"] != "b1"; g = got(f, 1) {
+		if g["follow.b"] != "b0" {
+			t.Fatalf("got %v", g)
+		}
 	}
 }
