@@ -594,8 +594,20 @@ impl Batch {
         self.id.first_seq + self.count as u64
     }
 
+    /// Whether its events read: a compressed block that does not decompress to its length is
+    /// an error (parsing does not decompress). A node refuses such a batch from a client
+    /// before it acknowledges it (precog#206): the CRC covers the block, so only a broken or
+    /// hostile producer makes one, and stored it would be acknowledged and unreadable.
+    pub fn readable(&self) -> Result<()> {
+        match self.z {
+            Some(_) => self.visit_events(|_, _, _| {}),
+            None => Ok(()),
+        }
+    }
+
     /// The batch's events, without dropped ones. A damaged compressed block (only a broken
-    /// producer can write one: the CRC covers it) yields none; `try_events` reports it.
+    /// producer can write one: the CRC covers it; a node refuses it, `readable`) yields none;
+    /// `try_events` reports it.
     pub fn events(&self) -> impl Iterator<Item = Event> + use<> {
         self.try_events().unwrap_or_default().into_iter()
     }
@@ -2371,6 +2383,7 @@ mod props {
                 let vr = b.visit_events(|s, t, p| got.push((s, t, p.to_vec())));
                 let tr = b.try_events();
                 prop_assert_eq!(vr.is_ok(), tr.is_ok());
+                prop_assert_eq!(b.readable().is_ok(), vr.is_ok());
             }
             // 2. Replace compressed block with valid lz4 of a shorter buffer (wrong raw_len)
             if raw_len > 0 {
@@ -2381,6 +2394,8 @@ mod props {
                 let b = Batch::parse(with_crc(bad)).unwrap();
                 let is_err = b.visit_events(|_, _, _| {}).is_err();
                 prop_assert!(is_err);
+                prop_assert!(b.readable().is_err());
+                prop_assert!(parsed.readable().is_ok());
             }
         }
     }
