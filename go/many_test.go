@@ -151,19 +151,62 @@ func TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried(t *testing.T)
 	// Why: AppendMany saves a node a frame per append only if appends that wait are put in one
 	// frame; the acks are matched to appends by place, and one whose ack is Unknown is retried.
 	// The first goes alone, as an Append, while the window has room; those waiting for it go
-	// together.
-	n := &fakeNode{protocol: 2, alone: map[string]int{}, hold: 100 * time.Millisecond}
-	a := n.serve(t)
-	cl, _ := Connect([]string{a}, "t")
-	cl.AppendWindow = 1
-	defer cl.Close()
-	appendAll(t, cl, 32, func(i int) bool { return i == 7 })
-	sent := len(n.alone)
-	for _, f := range n.many {
-		sent += len(f)
-	}
-	if len(n.many) == 0 || len(n.many) > 4 || sent < 33 {
-		t.Fatalf("%d appends in %d frames and %d alone: %v", sent, len(n.many), len(n.alone), n.many)
+	// together. The batch the node answers Unknown in a frame is the first (sent alone: answered,
+	// not retried) or one that waits (in a frame: retried until it is answered). Which one went
+	// first was the goroutines' order before, and the first going alone failed the count.
+	for _, u := range []int{0, 7} {
+		n := &fakeNode{protocol: 2, alone: map[string]int{}, hold: 100 * time.Millisecond}
+		a := n.serve(t)
+		cl, _ := Connect([]string{a}, "t")
+		cl.AppendWindow = 1
+		name := func(i int) string {
+			if i == u {
+				return string([]byte{'u', byte(i)})
+			}
+			return string([]byte{'b', byte(i)})
+		}
+		var wg sync.WaitGroup
+		for i := range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := cl.append(context.Background(), 0, []byte(name(i)), 2); err != nil {
+					t.Errorf("batch %d: %v", i, err)
+				}
+			}()
+			// (the first is out, alone, before the others start)
+			for i == 0 {
+				n.mu.Lock()
+				out := len(n.alone)
+				n.mu.Unlock()
+				if out > 0 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		wg.Wait()
+		cl.Close()
+		inFrames := map[string]int{}
+		for _, f := range n.many {
+			for _, b := range f {
+				inFrames[b]++
+			}
+		}
+		for i := range 32 {
+			if n.alone[name(i)]+inFrames[name(i)] == 0 {
+				t.Fatalf("u=%d: batch %d never sent: alone %v, frames %v", u, i, n.alone, n.many)
+			}
+		}
+		if len(n.many) == 0 || len(n.many) > 4 {
+			t.Fatalf("u=%d: %d frames for 31 waiting appends: %v", u, len(n.many), n.many)
+		}
+		switch uName := name(u); {
+		case u == 0 && (n.alone[uName] != 1 || inFrames[uName] != 0):
+			t.Fatalf("the first, alone, sent again: alone %v, frames %v", n.alone, n.many)
+		case u != 0 && (inFrames[uName] == 0 || n.alone[uName] == 0):
+			t.Fatalf("u=%d: the Unknown one not retried until answered alone: alone %v, frames %v", u, n.alone, n.many)
+		}
 	}
 }
 

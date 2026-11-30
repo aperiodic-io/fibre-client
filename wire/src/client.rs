@@ -1772,6 +1772,119 @@ mod model_append_many {
         });
     }
 
+    /// The appends of each frame a node took, by their bodies' sizes, for appends of `sizes`
+    /// sent through a window of one: the first alone, and the rest while it is held, so that they
+    /// wait together for the next frames.
+    async fn frames_for(sizes: &[usize]) -> Vec<Vec<usize>> {
+        let open = Arc::new(AtomicBool::new(false));
+        let (addr, seen, _) = node(PEER_PROTOCOL, Fault::None, open.clone(), Duration::ZERO).await;
+        let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
+        let c = Arc::get_mut(&mut client).unwrap();
+        (c.append_window, c.hedge_after, c.rpc_timeout) =
+            (1, Duration::from_secs(60), Duration::from_secs(60));
+        let mut appends = vec![];
+        for (i, &n) in sizes.iter().enumerate() {
+            let client = client.clone();
+            appends.push(tokio::spawn(async move {
+                client.append(0, &Bytes::from(vec![i as u8; n]), 1).await
+            }));
+            if i == 0 {
+                while seen.lock().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open.store(true, Ordering::Relaxed);
+        for a in appends {
+            let a = tokio::time::timeout(Duration::from_secs(30), a).await;
+            a.expect("the append was answered").unwrap().unwrap();
+        }
+        let seen = seen.lock();
+        // (the appends waiting reach the queue in either order)
+        let sizes = |parts: &Vec<Bytes>| {
+            let mut v: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+            v.sort_unstable();
+            v
+        };
+        seen.iter().map(|(_, parts)| sizes(parts)).collect()
+    }
+
+    /// Why: a frame is read whole by the node, up to `MAX_FRAME_BYTES`: a client that put more
+    /// in one would have the connection closed under every request on it, and one that sent
+    /// appends that fit one frame in several would save the node nothing. Appends that fit
+    /// together (each with its 4-byte length, under the frame's limit and its header's room) go
+    /// in one frame, at the edge too; two that do not, in two.
+    #[test]
+    fn appends_go_together_in_a_frame_as_far_as_it_holds_them() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // (a body is the batch and its copies byte)
+            let room = MAX_FRAME_BYTES - 1024;
+            assert_eq!(
+                frames_for(&[9, 19_999, 19_999, 19_999]).await,
+                [vec![10], vec![20_000; 3]]
+            );
+            // two that overfill the room by 8 bytes: one frame each
+            let half = room / 2;
+            assert_eq!(
+                frames_for(&[9, half - 1, half - 1]).await,
+                [vec![10], vec![half], vec![half]]
+            );
+            // three that fill the room exactly, each with its length: one frame
+            let third = room / 3 - 4;
+            assert_eq!(
+                frames_for(&[9, third - 1, third - 1, third - 1]).await,
+                [vec![10], vec![third; 3]]
+            );
+            // a big one and a small one that fit, the first's own length counted once
+            let big = room / 2;
+            let small = room - big - 8;
+            assert_eq!(
+                frames_for(&[9, big - 1, small - 1]).await,
+                [vec![10], vec![small, big]]
+            );
+        });
+    }
+
+    /// Why: a node's connection that closes fails its frames, and the appends retried meanwhile
+    /// join the link's queue, which the sender that began on the closed connection may drain: it
+    /// sends on the connection the link has now, not on the closed one (each append failed again
+    /// there, at once, until its deadline).
+    #[test]
+    fn a_sender_whose_connection_closed_sends_on_the_link_s_new_one() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let open = Arc::new(AtomicBool::new(true));
+            let (addr, seen, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
+            let link = Link::new(addr);
+            let live = link.conn("", Duration::from_secs(5), false).await.unwrap();
+            assert!(!live.is_closed());
+            // (a connection whose socket has ended: closed)
+            let closed = Arc::new(RpcClient::start(
+                Box::new(tokio::io::empty()),
+                Box::new(tokio::io::sink()),
+            ));
+            while !closed.is_closed() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *link.waiting.lock() = (vec![(encode_append(1, &batch(0)), tx)], 1);
+            link.send_waiting(closed, Duration::from_secs(5)).await;
+            let ack = rx.await.unwrap().expect("sent on the live connection");
+            assert!(Ack::decode(ack.body).unwrap().is_success());
+            assert_eq!(seen.lock().len(), 1);
+        });
+    }
+
     fn batch(i: usize) -> Bytes {
         let log = LogId {
             stream: format!("s{i}"),
