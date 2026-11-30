@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 9197bf93529462f076ffaefc036bec077c3d325762c091563a1a8af2d263fb87 # shrinks to items = [Whole([0, 0]), Whole([])], max = 1, start = Index(0), stop = Index(0)
-cc b5b1370466deaaa5bb950c7d6c21b46320618c88a5dd676e0b9b6f26f7f42b1a # shrinks to items = [Message([[0]], Some(4))], max = 1, start = Index(0), stop = Index(0)

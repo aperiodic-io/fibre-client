@@ -6,7 +6,7 @@
 use crate::proto::*;
 use crate::rpc::RpcClient;
 use crate::transport::Addr;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
@@ -235,6 +235,32 @@ impl MeshClient {
             }
         }
         r
+    }
+
+    /// A request that must be applied at most once (a delete: each application forgets the
+    /// writers there are then, so one sent again after it was applied also forgets a writer
+    /// that started in between: precog#206), to the first node from `start` that takes the
+    /// dial, and that node's answer with its index. A node that cannot be dialled was sent
+    /// nothing, and the next one is tried; one that was sent the request and did not answer
+    /// may have applied it, and no other is asked: the outcome is unknown (precog-models
+    /// `deletes/Asked`, rule Once).
+    pub async fn once(&self, start: usize, kind: Kind, body: Bytes) -> Result<(usize, Frame)> {
+        let n = self.node_count();
+        let mut last = None;
+        for i in 0..n {
+            let node = turn(start, i, n);
+            if let Err(e) = self.link(node).await {
+                last = Some(e);
+                continue;
+            }
+            let r = self.raw(node, kind, body).await;
+            return r.map(|f| (node, f)).with_context(|| {
+                format!("outcome unknown: node {node} was sent the request and did not answer")
+            });
+        }
+        Err(last
+            .expect("at least one node")
+            .context("no node took the dial"))
     }
 
     /// Opens a feed on node `node` over a connection of its own (`sub`: an encoded
@@ -958,6 +984,113 @@ mod props {
             let took = crate::clock::now() - start;
             assert!(took >= t, "not sent to the node it names: {took:?}");
         });
+    }
+
+    /// How a node takes a request `once` sends it, in the model's terms (`deletes/Asked`).
+    #[derive(Clone, Copy, Debug)]
+    enum Takes {
+        /// The dial fails: nothing is sent.
+        Refuses,
+        /// It is sent the request and answers it.
+        Answers,
+        /// It is sent the request and never answers (frozen, or its answer lost).
+        Silent,
+        /// It is sent the request and closes the connection (killed after it applied it).
+        Closes,
+    }
+
+    /// A node that takes a request as `t` says, after answering the hello, and counts the
+    /// requests it was sent.
+    async fn taking(t: Takes, sent: Arc<AtomicUsize>) -> Addr {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        if matches!(t, Takes::Refuses) {
+            return addr; // (dropped: nothing listens)
+        }
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let mut out = bytes::BytesMut::new();
+                        if f.kind == Kind::Hello {
+                            Frame::new(Kind::Ack, f.req_id, Bytes::new()).encode_into(&mut out);
+                        } else {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                            match t {
+                                Takes::Answers => {
+                                    Frame::new(Kind::ControlResp, f.req_id, "{}".into())
+                                        .encode_into(&mut out)
+                                }
+                                Takes::Closes => return,
+                                Takes::Silent | Takes::Refuses => continue,
+                            }
+                        }
+                        c.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Why: a delete sent again after a node applied it also deletes a writer that started
+        /// in between (precog#206). `once` sends the request to the first node that takes the
+        /// dial and to no other: its answer, or an outcome unknown; none taking the dial is a
+        /// failure with nothing sent. The model's rule Once (`deletes/Asked`), at the code.
+        #[test]
+        fn model_once_sends_a_request_to_one_node_at_most(
+            takes in prop::collection::vec(
+                prop_oneof![
+                    Just(Takes::Refuses),
+                    Just(Takes::Answers),
+                    Just(Takes::Silent),
+                    Just(Takes::Closes),
+                ],
+                1..4,
+            ),
+            start in 0usize..4,
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let start = start % takes.len();
+            let sent: Vec<Arc<AtomicUsize>> = takes.iter().map(|_| Arc::default()).collect();
+            let r = rt.block_on(async {
+                let mut addrs = vec![];
+                for (t, n) in takes.iter().zip(&sent) {
+                    addrs.push(taking(*t, n.clone()).await);
+                }
+                let mut client = MeshClient::new(addrs, String::new()).unwrap();
+                Arc::get_mut(&mut client).unwrap().rpc_timeout = Duration::from_millis(200);
+                client.once(start, Kind::Control, Bytes::from_static(b"{}")).await
+            });
+            // the reference: the first node from `start` that takes the dial, and only it
+            let n = takes.len();
+            let first = (0..n).map(|i| turn(start, i, n)).find(|&i| !matches!(takes[i], Takes::Refuses));
+            for (i, s) in sent.iter().enumerate() {
+                prop_assert_eq!(s.load(Ordering::Relaxed), usize::from(Some(i) == first), "node {}", i);
+            }
+            match (first.map(|i| takes[i]), r) {
+                (Some(Takes::Answers), Ok((i, f))) => {
+                    prop_assert_eq!(Some(i), first);
+                    prop_assert_eq!(f.kind, Kind::ControlResp);
+                }
+                (Some(Takes::Silent | Takes::Closes), Err(e)) => {
+                    prop_assert!(format!("{e:#}").contains("outcome unknown"), "{:#}", e);
+                }
+                (None, Err(e)) => {
+                    prop_assert!(!format!("{e:#}").contains("outcome unknown"), "{:#}", e);
+                }
+                (t, r) => prop_assert!(false, "{:?}: {:?}", t, r.map(|x| x.0)),
+            }
+        }
     }
 
     fn delivered(s: &mut Subscription) -> Vec<(String, u64, u64)> {

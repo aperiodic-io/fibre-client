@@ -984,6 +984,12 @@ pub enum Control {
     Delete {
         stream: String,
     },
+    /// The epoch the stream is deleted below as its nodes have it (0: never deleted). A
+    /// caller told a delete's outcome is unknown asks it: above what it was before the
+    /// delete was sent, the delete took effect. Answered as `ControlResp::Deleted`.
+    Floor {
+        stream: String,
+    },
     /// The names of the streams with this prefix that hold something, in order, after
     /// `after`: at most `limit` (`Node::streams`). `local`: what this node holds alone, which
     /// is what the node that was asked asks its peers.

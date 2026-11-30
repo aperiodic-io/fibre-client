@@ -380,11 +380,52 @@ impl Client {
     /// the epoch it is deleted below (0: there was nothing of it to delete). A producer created
     /// after this (its epoch is the clock, above any before it) writes a new stream of the
     /// name; one created before is refused.
+    ///
+    /// Sent to one node at most: a delete applied again would also delete a writer that
+    /// started in between (precog#206). When the node it was sent to does not answer, the
+    /// stream's floor is asked of another: risen since before the delete was sent, the delete
+    /// took effect (or another one did) and that is the answer. Otherwise the outcome is
+    /// unknown: the node may still apply it, and `deleted_below` tells when it has.
     pub async fn delete(&self, stream: &str) -> Result<u64> {
+        let node = self.preferred(stream);
+        // (asked of the next node: the delete's own may be the one that fails it)
+        let before = self.floor_at(node + 1, stream).await.ok();
         let c = Control::Delete {
             stream: stream.into(),
         };
-        let (_, r) = self.control(self.preferred(stream), &c).await?;
+        let body = Bytes::from(serde_json::to_vec(&c)?);
+        let f = match self.mc.once(node, Kind::Control, body).await {
+            Ok((_, f)) => f,
+            Err(e) => {
+                if let Some(before) = before
+                    && let Ok(now) = self.floor_at(node + 1, stream).await
+                    && now > before
+                {
+                    return Ok(now);
+                }
+                return Err(e.context(format!(
+                    "the stream was deleted below {before:?} before: once deleted_below is above that, the delete took effect"
+                )));
+            }
+        };
+        let f = crate::rpc::RpcClient::answer(f)?;
+        anyhow::ensure!(f.kind == Kind::ControlResp, "unexpected {:?}", f.kind);
+        let r: ControlResp = serde_json::from_slice(&f.body)?;
+        r.deleted().with_context(|| format!("unexpected {r:?}"))
+    }
+
+    /// The epoch `stream` is deleted below, as its nodes have it (0: never deleted): above
+    /// what it was before a delete whose outcome was unknown, that delete took effect.
+    pub async fn deleted_below(&self, stream: &str) -> Result<u64> {
+        self.floor_at(self.preferred(stream), stream).await
+    }
+
+    /// `deleted_below`, asked of node `start` first.
+    async fn floor_at(&self, start: usize, stream: &str) -> Result<u64> {
+        let c = Control::Floor {
+            stream: stream.into(),
+        };
+        let (_, r) = self.control(start, &c).await?;
         r.deleted().with_context(|| format!("unexpected {r:?}"))
     }
 
