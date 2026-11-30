@@ -724,6 +724,58 @@ mod props {
         assert_eq!((n, r.2), (100, 2), "one read of the frames, one of the end");
     }
 
+    /// Why: as `small_frames_are_read_in_one_read_of_64_kib`, for the reader a node serves
+    /// clients with: one read of 64 KiB for a hundred small frames, not one per header.
+    #[tokio::test]
+    async fn model_admitted_small_frames_are_read_in_one_read_of_64_kib() {
+        let mut b = BytesMut::new();
+        for id in 0..100 {
+            Frame::new(Kind::Push, id, bytes::Bytes::from_static(&[7; 20])).encode_into(&mut b);
+        }
+        let mut r = Chunks(b.to_vec(), vec![], 0);
+        let (mut buf, meter) = (BytesMut::new(), Meter::new(1 << 20));
+        let mut n = 0;
+        while read_frame_admitted(&mut r, &mut buf, &meter)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            n += 1;
+        }
+        assert_eq!((n, r.2), (100, 2), "one read of the frames, one of the end");
+    }
+
+    /// Why: a body on its way holds its own bytes of the budget's half for bodies in flight
+    /// (all of the half at most), so the half is shared by the bodies that fit in it; and a
+    /// frame of a read's 64 KiB or less holds none of it, so small requests are never held
+    /// behind stalled bodies.
+    #[tokio::test]
+    async fn model_admitted_a_body_on_its_way_holds_its_bytes_of_the_half() {
+        let meter = Meter::new(8 << 20);
+        let half = meter.unread.available_permits();
+        let held = async |len: usize| {
+            let (mut tx, mut rx) = tokio::io::duplex(64 << 10);
+            tokio::spawn(async move {
+                let _ = tx.write_all(&(len as u32).to_le_bytes()).await;
+                let _ = tx.write_all(&[1u8; 9]).await;
+                std::future::pending::<()>().await;
+            });
+            let m = meter.clone();
+            let read = tokio::spawn(async move {
+                let _ = read_frame_admitted(&mut rx, &mut BytesMut::new(), &m).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let held = half - meter.unread.available_permits();
+            read.abort();
+            let _ = read.await;
+            held
+        };
+        assert_eq!(held(2000).await, 0);
+        assert_eq!(held(64 << 10).await, 0);
+        assert_eq!(held(100_000).await, 100_004);
+        assert_eq!(held(6 << 20).await, half);
+    }
+
     #[tokio::test]
     async fn small_frames_detach_from_large_receive_slab_while_large_frames_stay_zero_copy() {
         let cap = 64 * 1024;
