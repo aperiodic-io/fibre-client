@@ -1,7 +1,10 @@
 /** The service refused a request, or answered with an error: its status and what it said. */
 export class PrecogError extends Error {
-  constructor(status: number, message: string);
+  constructor(status: number, message: string, code?: string);
   readonly status: number;
+  /** The door's machine-readable code ("forbidden", "conflict", ...); undefined from a door
+   *  that sends none. */
+  readonly code: string | undefined;
 }
 /** 401: the key is not one the service takes (unknown or revoked). */
 export class Unauthorized extends PrecogError {}

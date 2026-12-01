@@ -3,12 +3,15 @@
 // (`codec.js`). Node 20.3+, Deno, Bun. (Not a
 // browser's page: the door sends no CORS headers, and a tenant's key there is anyone's.)
 
-/** The service refused a request, or answered with an error: its status and what it said. */
+/** The service refused a request, or answered with an error: its status, what it said, and
+ *  its machine-readable `code` (e.g. "forbidden", "conflict"; undefined from a door that
+ *  sends none). */
 export class PrecogError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.name = new.target.name;
     this.status = status;
+    this.code = code;
   }
 }
 /** 401: the key is not one the service takes (unknown or revoked). */
@@ -122,7 +125,7 @@ export class Precog {
         if (tries >= this.#retries || !again(0)) throw e;
       }
       if (status && (tries >= this.#retries || !again(status))) {
-        throw new (TYPED[status] ?? PrecogError)(status, said.error ?? `HTTP ${status}`);
+        throw new (TYPED[status] ?? PrecogError)(status, said.error ?? `HTTP ${status}`, said.code);
       }
       await sleep(this.#backoffMs * 2 ** tries);
     }
@@ -240,7 +243,7 @@ export class Precog {
         const res = await this.#fetch(at, { headers: this.#headers, signal: cut });
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           const said = await res.json().catch(() => ({}));
-          throw new (TYPED[res.status] ?? PrecogError)(res.status, said.error ?? `HTTP ${res.status}`);
+          throw new (TYPED[res.status] ?? PrecogError)(res.status, said.error ?? `HTTP ${res.status}`, said.code);
         }
         if (res.ok) {
           const [feed, text, reader] = [sse(), new TextDecoder(), res.body.getReader()];

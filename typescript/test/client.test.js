@@ -51,14 +51,16 @@ test('an epoch comes back exact from an append, a read, a tail and a delete', as
 // delete), so each must arrive as its own type, with what the service said.
 test('each refusal is its own error', async (t) => {
   const [s, c] = await door(t);
-  await assert.rejects(c.read('other/s'), (e) => e instanceof Forbidden && e.status === 403 && /other\/s/.test(e.message));
+  await assert.rejects(c.read('other/s'), (e) => e instanceof Forbidden && e.status === 403 && e.code === 'forbidden' && /other\/s/.test(e.message));
   s.faults.push('507');
-  await assert.rejects(c.append('acme/s', 'x'), (e) => e instanceof QuotaExceeded && e.status === 507);
+  await assert.rejects(c.append('acme/s', 'x'), (e) => e instanceof QuotaExceeded && e.status === 507 && e.code === 'quota');
   s.key = 'another';
-  await assert.rejects(c.append('acme/s', 'x'), (e) => e instanceof Unauthorized && e.status === 401);
+  await assert.rejects(c.append('acme/s', 'x'), (e) => e instanceof Unauthorized && e.status === 401 && e.code === 'unauthorized');
   await assert.rejects(c.list(), Unauthorized);
-  await assert.rejects(c.tail('acme/s').next(), Unauthorized);
+  await assert.rejects(c.tail('acme/s').next(), (e) => e instanceof Unauthorized && e.code === 'unauthorized');
   assert.ok(new Unauthorized(401, '') instanceof PrecogError);
+  // (a door from before the code: none)
+  assert.equal(new PrecogError(500, 'x').code, undefined);
 });
 
 // Why: an append has no identity at this door, so one sent twice is stored twice. The door

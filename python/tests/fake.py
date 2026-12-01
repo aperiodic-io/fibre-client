@@ -91,7 +91,7 @@ class Fake:
         q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         body = h.rfile.read(int(h.headers.get("Content-Length", 0)))
         if h.headers.get("Authorization") != f"Bearer {self.key}":
-            return h.say(401, {"error": "a tenant's token"})
+            return h.say(401, {"code": "unauthorized", "error": "a tenant's token"})
         if u.path == "/v1/usage":
             self.asked = u.query
             return h.say(200, {"requests": 1, "appended_events": 3, "appended_bytes": 0,
@@ -102,28 +102,28 @@ class Fake:
             return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
         m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail)?", u.path)
         if not m:
-            return h.say(404, {"error": "no such request"})
+            return h.say(404, {"code": "not_found", "error": "no such request"})
         name, what = unquote(m[1]), m[2]
         if not name.startswith("acme/"):
-            return h.say(403, {"error": f"forbidden: {name}"})
+            return h.say(403, {"code": "forbidden", "error": f"forbidden: {name}"})
         at = _index(q.get("cursor") or h.headers.get("Last-Event-ID", ""))
         if h.command == "DELETE" and not what:
             fault = self.faults.pop(0) if self.faults else None
             if fault == "429":
-                return h.say(429, {"error": "over the rate: try again"})
+                return h.say(429, {"code": "rate_limited", "error": "over the rate: try again"})
             self.streams.pop(name, None)
             self.deletes = getattr(self, "deletes", 0) + 1
             if fault == "503-stored":
-                return h.say(503, {"error": "no answer in time"})
+                return h.say(503, {"code": "unavailable", "error": "no answer in time"})
             return h.say(200, {"deleted_below": EPOCH + 1})
         if h.command == "POST" and what == "/events":
             fault = self.faults.pop(0) if self.faults else None
             if fault == "429":
-                return h.say(429, {"error": "over the append rate: try again"})
+                return h.say(429, {"code": "rate_limited", "error": "over the append rate: try again"})
             if fault == "507":
-                return h.say(507, {"error": "the tenant stores 9 of 5 bytes: delete streams"})
+                return h.say(507, {"code": "quota", "error": "the tenant stores 9 of 5 bytes: delete streams"})
             if fault == "413":
-                return h.say(413, {"error": "an event over 64 MiB"})
+                return h.say(413, {"code": "too_large", "error": "an event over 64 MiB"})
             at = None
             if h.headers.get("Content-Type") == "application/x-precog-extents":
                 # an encoded event under its key, one sequence
@@ -132,7 +132,7 @@ class Fake:
                 at = {"writer": writer, "epoch": int(epoch), "seq": int(seq), "next_seq": int(seq) + 1}
                 had = self.keys.get(key)
                 if had is not None and had != body.hex():
-                    return h.say(409, {"error": "the key names other bytes"})
+                    return h.say(409, {"code": "conflict", "error": "the key names other bytes"})
                 if had is not None:
                     body = None
                 self.keys[key] = body.hex() if body is not None else had
@@ -144,7 +144,7 @@ class Fake:
             if fault == "reset-stored":
                 return h.connection.shutdown(socket.SHUT_RDWR)
             if fault == "503-stored":
-                return h.say(503, {"error": "no answer in time"})
+                return h.say(503, {"code": "unavailable", "error": "no answer in time"})
             return h.say(200, at or {"writer": "http-fake", "epoch": EPOCH, "seq": len(events) - 1})
         if h.command == "GET" and what == "/events":
             if self.cut_reads:
@@ -174,4 +174,4 @@ class Fake:
                     h.wfile.write(message)
             except OSError:
                 return
-        h.say(404, {"error": "no such request"})
+        h.say(404, {"code": "not_found", "error": "no such request"})

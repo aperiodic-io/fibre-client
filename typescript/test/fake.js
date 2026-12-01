@@ -34,7 +34,7 @@ export async function fake({ pageSize = 3 } = {}) {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(json(v));
     };
-    if (req.headers.authorization !== `Bearer ${s.key}`) return say(401, { error: "a tenant's token" });
+    if (req.headers.authorization !== `Bearer ${s.key}`) return say(401, { code: 'unauthorized', error: "a tenant's token" });
     if (u.pathname === '/v1/usage') return say(200, { requests: 1, appended_events: s.appends, appended_bytes: 0, read_bytes: 0, stored: null, stored_at_ms: 0, asked: u.search });
     if (u.pathname === '/v1/streams') {
       const prefix = u.searchParams.get('prefix') ?? 'acme/';
@@ -44,16 +44,16 @@ export async function fake({ pageSize = 3 } = {}) {
       return say(200, { streams: names.slice(0, limit), more: names.length > limit });
     }
     const m = /^\/v1\/streams\/(.+?)(\/events|\/tail)?$/.exec(u.pathname);
-    if (!m) return say(404, { error: 'no such request' });
+    if (!m) return say(404, { code: 'not_found', error: 'no such request' });
     const name = decodeURIComponent(m[1]);
-    if (!name.startsWith('acme/')) return say(403, { error: `forbidden: ${name}` });
+    if (!name.startsWith('acme/')) return say(403, { code: 'forbidden', error: `forbidden: ${name}` });
     const from = index(u.searchParams.get('cursor') ?? req.headers['last-event-id']);
     if (req.method === 'DELETE' && !m[2]) {
       const fault = s.faults.shift();
-      if (fault === '429') return say(429, { error: 'over the rate: try again' });
+      if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the rate: try again' });
       s.streams.delete(name);
       s.deletes = (s.deletes ?? 0) + 1;
-      if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+      if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
       return say(200, { deleted_below: EPOCH + 1n });
     }
     if (req.method === 'POST' && m[2] === '/events') {
@@ -61,9 +61,9 @@ export async function fake({ pageSize = 3 } = {}) {
       req.on('data', (c) => parts.push(c));
       req.on('end', () => {
         const fault = s.faults.shift();
-        if (fault === '429') return say(429, { error: 'over the append rate: try again' });
-        if (fault === '507') return say(507, { error: 'the tenant stores 9 of 5 bytes: delete streams' });
-        if (fault === '413') return say(413, { error: 'an event over 64 MiB' });
+        if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the append rate: try again' });
+        if (fault === '507') return say(507, { code: 'quota', error: 'the tenant stores 9 of 5 bytes: delete streams' });
+        if (fault === '413') return say(413, { code: 'too_large', error: 'an event over 64 MiB' });
         const events = s.streams.get(name) ?? [];
         s.streams.set(name, events);
         const body = Buffer.concat(parts);
@@ -73,21 +73,21 @@ export async function fake({ pageSize = 3 } = {}) {
           const [writer, epoch, seq] = key.split(':');
           const at = { writer, epoch: BigInt(epoch), seq: Number(seq), next_seq: Number(seq) + 1 };
           const had = s.keys.get(key);
-          if (had !== undefined && had !== body.toString('hex')) return say(409, { error: 'the key names other bytes' });
+          if (had !== undefined && had !== body.toString('hex')) return say(409, { code: 'conflict', error: 'the key names other bytes' });
           if (had === undefined) {
             s.keys.set(key, body.toString('hex'));
             events.push(body);
             s.appends++;
           }
           if (fault === 'reset-stored') return req.socket.destroy();
-          if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+          if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
           return say(200, at);
         }
         events.push(body);
         s.appends++;
         tails.forEach((pump) => pump());
         if (fault === 'reset-stored') return req.socket.destroy();
-        if (fault === '503-stored') return say(503, { error: 'no answer in time' });
+        if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
         say(200, { writer: 'http-fake', epoch: EPOCH, seq: events.length - 1 });
       });
       return;
@@ -115,7 +115,7 @@ export async function fake({ pageSize = 3 } = {}) {
       res.on('close', () => tails.delete(res));
       return pump();
     }
-    say(404, { error: 'no such request' });
+    say(404, { code: 'not_found', error: 'no such request' });
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
   s.url = `http://127.0.0.1:${server.address().port}`;

@@ -74,16 +74,18 @@ class Client(unittest.TestCase):
         s, c = self.door()
         with self.assertRaisesRegex(Forbidden, "other/s") as refused:
             c.read("other/s")
-        self.assertEqual(refused.exception.status, 403)
+        self.assertEqual((refused.exception.status, refused.exception.code), (403, "forbidden"))
         s.faults.append("507")
         with self.assertRaises(QuotaExceeded) as refused:
             c.append("acme/s", b"x")
-        self.assertEqual(refused.exception.status, 507)
+        self.assertEqual((refused.exception.status, refused.exception.code), (507, "quota"))
         s.key = "another"
         with self.assertRaises(Unauthorized) as refused:
             c.append("acme/s", b"x")
-        self.assertEqual(refused.exception.status, 401)
+        self.assertEqual((refused.exception.status, refused.exception.code), (401, "unauthorized"))
         self.assertRaises(Unauthorized, c.list)
+        # (a door from before the code: none)
+        self.assertIsNone(PrecogError(500, "x").code)
         self.assertRaises(Unauthorized, next, c.tail("acme/s"))
         self.assertTrue(issubclass(Unauthorized, PrecogError))
 

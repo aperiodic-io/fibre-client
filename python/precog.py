@@ -28,11 +28,14 @@ __all__ = ["Precog", "Writer", "Event", "Page", "PrecogError", "Unauthorized", "
 
 
 class PrecogError(Exception):
-    """The service refused a request, or answered with an error: its status and what it said."""
+    """The service refused a request, or answered with an error: its status, what it said,
+    and its machine-readable `code` (e.g. "forbidden", "conflict"; None from a door that
+    sends none)."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, code: str | None = None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 class Unauthorized(PrecogError):
@@ -140,10 +143,11 @@ class Precog:
     @staticmethod
     def _refusal(res: http.client.HTTPResponse) -> PrecogError:
         try:
-            said = json.loads(res.read())["error"]
-        except (ValueError, KeyError, TypeError):
-            said = f"HTTP {res.status}"
-        return _TYPED.get(res.status, PrecogError)(res.status, said)
+            body = json.loads(res.read())
+            said, code = body["error"], body.get("code")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            said, code = f"HTTP {res.status}", None
+        return _TYPED.get(res.status, PrecogError)(res.status, said, code)
 
     def _ask(self, method: str, path: str, body: bytes | None, again, headers=None) -> dict:
         """One request, sent again while `again(status)` says its answer allows it (status 0:
