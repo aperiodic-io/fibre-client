@@ -698,6 +698,14 @@ pub enum Kind {
     /// answer says `PEER_PROTOCOL` 2 or above: a node of a version before it closes the
     /// connection on an unknown kind.
     AppendMany = 14,
+    /// A standby collector's events named by their dedup hashes alone (crates/models/src/
+    /// ab_dedup.rs), `encode_shadow`'s body, answered once by a `Want` on its req_id: the
+    /// hashes the node matched no stored copy of, whose payloads it asks for as an ordinary
+    /// append. Sent only to a node whose hello answer says `PEER_PROTOCOL` 3 or above.
+    Shadow = 15,
+    /// A node's answer to a `Shadow` (`encode_want`'s body): the shadow's hashes it asks the
+    /// payloads of; none, every one matched a durable copy.
+    Want = 16,
 }
 
 impl Kind {
@@ -717,6 +725,8 @@ impl Kind {
             12 => Kind::SubscribeMany,
             13 => Kind::ReplicateMany,
             14 => Kind::AppendMany,
+            15 => Kind::Shadow,
+            16 => Kind::Want,
             _ => bail!("unknown frame kind {v}"),
         })
     }
@@ -772,8 +782,8 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// The protocol this version speaks, in a node's answer to a hello, a peer's or a client's
 /// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
 /// answers with an empty body: 0.
-/// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`.
-pub const PEER_PROTOCOL: u32 = 2;
+/// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`. 3: `Kind::Shadow` and `Kind::Want`.
+pub const PEER_PROTOCOL: u32 = 3;
 
 /// The peer protocol a hello's answer says (`PEER_PROTOCOL`): 0 for an empty one.
 pub fn peer_protocol(answer: &[u8]) -> u32 {
@@ -846,6 +856,71 @@ pub fn encode_append_many(appends: &[Bytes]) -> Bytes {
 pub fn decode_append_many(body: Bytes) -> Result<Vec<Bytes>> {
     let parts = parts(&body, 0).context("a damaged append frame")?;
     Ok(parts.into_iter().map(|r| body.slice(r)).collect())
+}
+
+/// A dedup key's digest in its stream's dedup index (`xxh3` of the key, seeded by the stream's
+/// own `xxh3`): what a node indexes an event by, and what a shadow names it by.
+pub fn dedup_digest(stream: &str, key: &[u8]) -> u64 {
+    let seed = xxhash_rust::xxh3::xxh3_64(stream.as_bytes());
+    xxhash_rust::xxh3::xxh3_64_with_seed(key, seed)
+}
+
+/// The most hashes a shadow or a want carries.
+pub const MAX_SHADOW: usize = 1 << 16;
+
+/// `Kind::Shadow`'s body: `u16 stream_len | stream | n × u64 hash`, the hashes `dedup::digest`'s
+/// of the events' dedup keys, 1 to `MAX_SHADOW` of them (the body's length gives `n`).
+pub fn encode_shadow(stream: &str, hashes: &[u64]) -> Bytes {
+    let mut b = BytesMut::with_capacity(2 + stream.len() + 8 * hashes.len());
+    b.put_u16_le(stream.len() as u16);
+    b.put_slice(stream.as_bytes());
+    for &h in hashes {
+        b.put_u64_le(h);
+    }
+    b.freeze()
+}
+
+/// Where a shadow's stream ends and how many hashes follow, if its bytes are of that form.
+fn shadow_parts(b: &[u8]) -> Option<(usize, usize)> {
+    let n = u16::from_le_bytes(b.get(..2)?.try_into().ok()?) as usize;
+    let end = 2 + n;
+    let rest = b.len().checked_sub(end)?;
+    let hashes = rest / 8;
+    (n > 0 && n <= MAX_NAME && rest.is_multiple_of(8) && hashes > 0 && hashes <= MAX_SHADOW)
+        .then_some((end, hashes))
+}
+
+fn hashes_at(b: &[u8]) -> Vec<u64> {
+    (b.chunks_exact(8))
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+/// `encode_shadow`'s stream and hashes, refused unless the bytes are exactly of its form.
+pub fn decode_shadow(b: &[u8]) -> Result<(String, Vec<u64>)> {
+    let (end, _) = shadow_parts(b).context("a damaged shadow")?;
+    let stream = std::str::from_utf8(&b[2..end]).context("a shadow's stream")?;
+    Ok((stream.into(), hashes_at(&b[end..])))
+}
+
+/// `Kind::Want`'s body: `n × u64 hash`, at most `MAX_SHADOW` (none: every one matched).
+pub fn encode_want(hashes: &[u64]) -> Bytes {
+    let mut b = BytesMut::with_capacity(8 * hashes.len());
+    for &h in hashes {
+        b.put_u64_le(h);
+    }
+    b.freeze()
+}
+
+/// How many hashes a want's bytes hold, if they are of its form.
+fn want_parts(b: &[u8]) -> Option<usize> {
+    (b.len().is_multiple_of(8) && b.len() / 8 <= MAX_SHADOW).then_some(b.len() / 8)
+}
+
+/// `encode_want`'s hashes, refused unless the bytes are exactly of its form.
+pub fn decode_want(b: &[u8]) -> Result<Vec<u64>> {
+    want_parts(b).with_context(|| format!("a damaged want of {} bytes", b.len()))?;
+    Ok(hashes_at(b))
 }
 
 /// The answer to a `Kind::ReplicateMany`: each batch's ack, in order.
@@ -1944,6 +2019,64 @@ mod props {
             let _ = decode_append_many(Bytes::from(junk));
         }
 
+        /// Why: a client names an event as the node's dedup index does, in any SDK: the Go
+        /// SDK's `DedupDigest` is pinned to this same value (`TestShadowsAndWantsMatchRust`).
+        #[test]
+        fn a_dedup_digest_is_the_same_in_every_sdk(_x in 0u8..1) {
+            let key = xxhash_rust::xxh3::xxh3_64(b"event-1").to_le_bytes();
+            prop_assert_eq!(dedup_digest("feed", &key), 3676864842400695604);
+        }
+
+        /// Why: a standby collector's shadow names its events by their dedup hashes alone
+        /// (crates/models/src/ab_dedup.rs), and the node's want names the ones it asks the
+        /// payloads of: a hash misread would match an event the standby never saw, or want one
+        /// it holds no payload of. Each reads back what was written; cut short, with a byte
+        /// after it, or with a damaged byte, it is refused or read as exactly the bytes it now
+        /// is; a shadow names a stream of 1 to 255 bytes and 1 to `MAX_SHADOW` hashes, a want
+        /// at most `MAX_SHADOW`; any bytes never panic.
+        #[test]
+        fn shadows_and_wants_read_back_and_damage_is_refused_or_read_as_it_is(
+            stream in "[a-z/]{1,20}",
+            hashes in prop::collection::vec(any::<u64>(), 1..20),
+            cut in any::<prop::sample::Index>(),
+            at in any::<prop::sample::Index>(),
+            flip in 1u8..,
+            junk in prop::collection::vec(any::<u8>(), 0..80),
+        ) {
+            let b = encode_shadow(&stream, &hashes);
+            prop_assert_eq!(decode_shadow(&b).unwrap(), (stream.clone(), hashes.clone()));
+            let w = encode_want(&hashes);
+            prop_assert_eq!(decode_want(&w).unwrap(), hashes.clone());
+            prop_assert_eq!(decode_want(&encode_want(&[])).unwrap(), Vec::<u64>::new());
+            for (bytes, shadow) in [(&b, true), (&w, false)] {
+                let read = |d: &[u8]| match shadow {
+                    true => decode_shadow(d).map(|(s, h)| encode_shadow(&s, &h)),
+                    false => decode_want(d).map(|h| encode_want(&h)),
+                };
+                if let Ok(again) = read(&bytes[..cut.index(bytes.len())]) {
+                    prop_assert_eq!(&again[..], &bytes[..cut.index(bytes.len())]);
+                }
+                prop_assert!(read(&[&bytes[..], &[0]].concat()).is_err());
+                let mut d = bytes.to_vec();
+                d[at.index(bytes.len())] ^= flip;
+                if let Ok(again) = read(&d) {
+                    prop_assert_eq!(&again[..], &d[..]);
+                }
+                let _ = read(&junk);
+            }
+            // (what each parse says of the bytes: where the stream ends, how many hashes)
+            prop_assert_eq!(shadow_parts(&b), Some((2 + stream.len(), hashes.len())));
+            prop_assert_eq!(want_parts(&w), Some(hashes.len()));
+            prop_assert!(decode_shadow(&encode_shadow("", &hashes)).is_err());
+            let most = vec![7u64; MAX_SHADOW];
+            prop_assert_eq!(want_parts(&encode_want(&most)), Some(MAX_SHADOW));
+            prop_assert_eq!(shadow_parts(&encode_shadow(&stream, &most)), Some((2 + stream.len(), MAX_SHADOW)));
+            prop_assert!(decode_shadow(&encode_shadow(&stream, &[])).is_err());
+            let too_many = vec![0u64; MAX_SHADOW + 1];
+            prop_assert!(decode_want(&encode_want(&too_many)).is_err());
+            prop_assert!(decode_shadow(&encode_shadow(&stream, &too_many)).is_err());
+        }
+
         /// Why: an append's ack names its batch by the crc in the batch's last 4 bytes, and a
         /// node and the gateway take it from a tenant's bytes before the batch is parsed (a
         /// refusal's ack): bytes too short to hold one panicked the request's task. Any bytes
@@ -2433,6 +2566,26 @@ mod props {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// `decode_shadow`'s and `decode_want`'s parses of a peer's bytes never panic, and take only
+    /// their forms: a shadow's stream of 1 to 255 bytes after its length, then at least one
+    /// whole hash, and nothing else; a want's whole hashes and nothing else.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn shadow_parts_take_only_their_form() {
+        let b: [u8; 19] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= b.len());
+        let b = &b[..n];
+        if let Some((end, hashes)) = shadow_parts(b) {
+            let len = u16::from_le_bytes([b[0], b[1]]) as usize;
+            assert!(end == 2 + len && (1..=MAX_NAME).contains(&len));
+            assert!(hashes >= 1 && end + 8 * hashes == n);
+        }
+        if let Some(hashes) = want_parts(b) {
+            assert!(8 * hashes == n);
+        }
+    }
 
     /// `decode_replicate_many`'s parse of a peer's bytes never panics, and takes only a frame
     /// of its form: an origin, then batches that are each non-empty, lie inside it one after

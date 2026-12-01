@@ -36,6 +36,13 @@ const (
 	// several appends to one node in one frame, one ack each in order; sent only to a node whose
 	// hello answer says protocol 2 or above (precog's crates/models/src/append_many.rs)
 	kindAppendMany = 14
+	// a standby collector's events by their dedup hashes alone, answered by a want of the
+	// hashes the node asks the payloads of; sent only to a node whose hello answer says
+	// protocol 3 or above (precog's crates/models/src/ab_dedup.rs)
+	kindShadow = 15
+	kindWant   = 16
+	// the most hashes a shadow or a want carries
+	maxShadow = 1 << 16
 
 	maxFrameBytes = 16 << 20
 	maxBatchBytes = 8 << 20
@@ -390,4 +397,26 @@ func (e *wireEntry) UnmarshalJSON(b []byte) error {
 	}
 	return errors.Join(json.Unmarshal(a[0], &e.Writer), json.Unmarshal(a[1], &e.Epoch),
 		json.Unmarshal(a[2], &e.Seq))
+}
+
+// encodeShadow is a shadow's body: u16 stream length | stream | the hashes, u64 each.
+func encodeShadow(stream string, hashes []uint64) []byte {
+	b := binary.LittleEndian.AppendUint16(make([]byte, 0, 2+len(stream)+8*len(hashes)), uint16(len(stream)))
+	b = append(b, stream...)
+	for _, h := range hashes {
+		b = binary.LittleEndian.AppendUint64(b, h)
+	}
+	return b
+}
+
+// decodeWant is a want's hashes, refused unless its bytes are whole hashes, at most maxShadow.
+func decodeWant(b []byte) ([]uint64, error) {
+	if len(b)%8 != 0 || len(b)/8 > maxShadow {
+		return nil, fmt.Errorf("precog: a damaged want of %d bytes", len(b))
+	}
+	hs := make([]uint64, len(b)/8)
+	for i := range hs {
+		hs[i] = binary.LittleEndian.Uint64(b[8*i:])
+	}
+	return hs, nil
 }

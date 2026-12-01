@@ -37,6 +37,9 @@ struct Link {
 /// An append waiting for its frame: its body (`encode_append`), and where its answer goes.
 type Waiting = (Bytes, tokio::sync::oneshot::Sender<Result<Frame>>);
 
+/// The most a node's `shadow_wait_ms` may add to a shadow's answer (`MeshClient::shadow`).
+pub const SHADOW_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a node that failed is not asked (`Link::down_until`).
 const DOWN: Duration = Duration::from_millis(250);
 
@@ -463,6 +466,44 @@ impl MeshClient {
         let c = self.dial(node).await?;
         let rx = c.subscribe(Kind::Subscribe, sub, 4).await?;
         Ok((c, rx))
+    }
+
+    /// A standby collector's shadow (crates/models/src/ab_dedup.rs) of `hashes` (`dedup_digest`
+    /// of each event's dedup key), to node `preferred` and then the others in turn until one
+    /// answers: the node that did, and the hashes its want names, whose payloads it asks for.
+    /// A node whose hello says a protocol below 3 is passed over (it would close the connection
+    /// on the kind). The answer waits the node's `shadow_wait_ms`: up to `SHADOW_WAIT` more
+    /// than a request's timeout.
+    pub async fn shadow(
+        &self,
+        preferred: usize,
+        stream: &str,
+        hashes: &[u64],
+    ) -> Result<(usize, Vec<u64>)> {
+        let body = encode_shadow(stream, hashes);
+        let n = self.node_count();
+        let mut last = anyhow::anyhow!("no node to send a shadow to");
+        for node in (0..n).map(|i| turn(preferred, i, n)) {
+            match self.shadow_at(node, body.clone()).await {
+                Ok(want) => return Ok((node, want)),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn shadow_at(&self, node: usize, body: Bytes) -> Result<Vec<u64>> {
+        let c = self.link(node).await?;
+        let link = self.links.read()[node].clone();
+        let speaks = link.protocol.load(Ordering::Relaxed);
+        anyhow::ensure!(
+            speaks >= 3,
+            "node {node} speaks protocol {speaks}: a shadow needs 3"
+        );
+        let t = crate::rpc::deadline(self.rpc_timeout + SHADOW_WAIT, body.len());
+        let f = RpcClient::answer(link.ask(&c, Kind::Shadow, body, t).await?)?;
+        anyhow::ensure!(f.kind == Kind::Want, "unexpected {:?} to a shadow", f.kind);
+        decode_want(&f.body)
     }
 
     pub async fn call(&self, node: usize, kind: Kind, body: Bytes) -> Result<Frame> {
@@ -1740,6 +1781,16 @@ mod model_append_many {
                                 w.lock().await.write_all(&out).await.unwrap();
                                 continue;
                             }
+                            // a shadow: wanted whole, the frame seen as an append of nothing
+                            Kind::Shadow => {
+                                frames.lock().push((f.kind, vec![]));
+                                let (_, hashes) = decode_shadow(&f.body).unwrap();
+                                let mut out = bytes::BytesMut::new();
+                                Frame::new(Kind::Want, f.req_id, encode_want(&hashes))
+                                    .encode_into(&mut out);
+                                w.lock().await.write_all(&out).await.unwrap();
+                                continue;
+                            }
                             Kind::Append => vec![f.body.clone()],
                             _ => decode_append_many(f.body.clone()).unwrap(),
                         };
@@ -1954,6 +2005,25 @@ mod model_append_many {
             epoch: 1,
         };
         Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap()
+    }
+
+    /// Why: a node of a release before `Kind::Shadow` closes the connection on a kind it does
+    /// not know, failing every request on it (crates/models/src/ab_dedup.rs): a standby's shadow
+    /// goes only to a node whose hello says `PEER_PROTOCOL` 3 or above, the next in turn
+    /// otherwise, and is refused, saying why, when none does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shadow_goes_only_to_a_node_that_speaks_its_protocol() {
+        let open = Arc::new(AtomicBool::new(true));
+        let (old, old_seen, _) = node(2, Fault::None, open.clone(), Duration::ZERO).await;
+        let (new, new_seen, _) = node(3, Fault::None, open.clone(), Duration::ZERO).await;
+        let mc = MeshClient::new(vec![old.clone(), new], "t".into()).unwrap();
+        let (at, want) = mc.shadow(0, "s", &[7, 9]).await.unwrap();
+        assert_eq!((at, want), (1, vec![7, 9]));
+        assert!(old_seen.lock().iter().all(|(k, _)| *k != Kind::Shadow));
+        assert!(new_seen.lock().iter().any(|(k, _)| *k == Kind::Shadow));
+        let mc = MeshClient::new(vec![old], "t".into()).unwrap();
+        let e = mc.shadow(0, "s", &[7]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("protocol"), "{e:#}");
     }
 
     proptest! {

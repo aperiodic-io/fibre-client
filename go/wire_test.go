@@ -288,3 +288,28 @@ func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 		t.Fatal("sequences past 2^64 were taken")
 	}
 }
+
+// A standby names its events by their DedupDigest, as the node's index does (precog's
+// proto::dedup_digest); its shadow and the node's want are the Rust layouts, and a damaged want
+// is refused.
+func TestShadowsAndWantsMatchRust(t *testing.T) {
+	if got := DedupDigest("feed", []byte("event-1")); got != 3676864842400695604 {
+		t.Errorf("DedupDigest(feed, event-1) = %d, Rust says 3676864842400695604", got)
+	}
+	want := []byte{4, 0, 'f', 'e', 'e', 'd', 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0}
+	if got := encodeShadow("feed", []uint64{7, 9}); !bytes.Equal(got, want) {
+		t.Errorf("encodeShadow = %v", got)
+	}
+	hs, err := decodeWant(want[6:])
+	if err != nil || len(hs) != 2 || hs[0] != 7 || hs[1] != 9 {
+		t.Errorf("decodeWant = %v %v", hs, err)
+	}
+	if hs, err := decodeWant(nil); err != nil || len(hs) != 0 {
+		t.Errorf("an empty want wants nothing: %v %v", hs, err)
+	}
+	for _, bad := range [][]byte{want[6:13], make([]byte, 8*(maxShadow+1))} {
+		if _, err := decodeWant(bad); err == nil {
+			t.Errorf("a want of %d bytes taken", len(bad))
+		}
+	}
+}

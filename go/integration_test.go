@@ -586,3 +586,173 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 		}
 	}
 }
+
+// An A/B pair (precog's crates/models/src/ab_dedup.rs): the active collector sends its events
+// in full, the standby only their hashes and its payloads of what the nodes want. A reader sees
+// each event either saw once: those both saw, those only the active saw, and those only the
+// standby saw, filled.
+func TestAStandbySendsOnlyWhatTheActiveMissed(t *testing.T) {
+	c := startCluster(t)
+	for i := range 3 {
+		c.start(t, i, func(cfg map[string]any) { cfg["shadow_wait_ms"] = 50 })
+	}
+	ctx := context.Background()
+	cl := connect(t, c)
+	a := cl.Producer("raw.ab", "active")
+	for i := range 6 {
+		id := fmt.Sprintf("e%d", i)
+		a.Send(uint64(i), []byte(id), []byte(id))
+	}
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := cl.Standby("raw.ab", "standby")
+	for i := 3; i < 9; i++ {
+		id := fmt.Sprintf("e%d", i)
+		if err := b.Send(uint64(i), []byte(id), []byte(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filled, err := b.Flush(ctx)
+	if err != nil || filled != 3 || b.Held() != 0 {
+		t.Fatalf("filled %d, held %d: %v", filled, b.Held(), err)
+	}
+	r, err := cl.Consumer(ctx, "raw.ab", "reader", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := payloads(drain(t, ctx, r, 4096))
+	seen := map[string]bool{}
+	for _, p := range got {
+		seen[p] = true
+	}
+	if len(got) != 9 || len(seen) != 9 {
+		t.Fatalf("want e0..e8 once each: %v", got)
+	}
+	if err := b.Send(0, nil, []byte("x")); err == nil {
+		t.Fatal("an event without a dedup id has no hash to send")
+	}
+}
+
+// A standby whose fill's outcome was unknown settles those events only by that fill's own
+// acknowledgement, sending the same batch again, never by a shadow a node could match against
+// the fill's copy while it is on that node alone (precog's ab_dedup.rs, AbLoss, FillSettles).
+func TestAStandbySettlesAFilledEventOnlyByItsFill(t *testing.T) {
+	c := startCluster(t)
+	cl := connect(t, c)
+	home := cl.preferred("raw.fill")
+	metrics := fmt.Sprintf("127.0.0.1:%d", freeBase(t))
+	wait := func(i int) func(map[string]any) {
+		return func(cfg map[string]any) {
+			cfg["shadow_wait_ms"] = 50
+			if i == home {
+				cfg["listen_metrics"] = metrics
+			}
+		}
+	}
+	for i := range 3 {
+		c.start(t, i, wait(i))
+	}
+	b := cl.Standby("raw.fill", "standby")
+	for i := range 3 {
+		id := fmt.Sprintf("f%d", i)
+		if err := b.Send(uint64(i), []byte(id), []byte(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3 {
+		if i != home {
+			c.kill(i)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if _, err := b.Flush(ctx); err == nil {
+		t.Fatal("a fill that reached one copy was taken")
+	}
+	cancel()
+	if b.Held() != 3 {
+		t.Fatalf("held %d: nothing is let go until its fill is acknowledged", b.Held())
+	}
+	for i := range 3 {
+		if i != home {
+			c.start(t, i, wait(i))
+		}
+	}
+	filled, err := b.Flush(context.Background())
+	if err != nil || filled != 0 || b.Held() != 0 {
+		t.Fatalf("filled %d anew, held %d: %v", filled, b.Held(), err)
+	}
+	// one shadow, the first flush's: the second sent the fill again and no shadow of it
+	if n := shadowsAnswered(t, metrics); n != "1" {
+		t.Fatalf("the preferred node answered %s shadows", n)
+	}
+	r, err := cl.Consumer(context.Background(), "raw.fill", "reader", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := payloads(drain(t, context.Background(), r, 4096)); len(got) != 3 {
+		t.Fatalf("want f0..f2 once each: %v", got)
+	}
+}
+
+// A standby given one node of a cluster settles a filled event only on two of the stream's nodes,
+// as one given them all does: it asks the stream's nodes how many keep it (precog's ab_dedup.rs,
+// AbLoss, FillSettles). It asked for one copy, as for a cluster of one, and let go of an event on
+// that node alone.
+func TestAStandbyGivenOneNodeFillsOnTwoCopies(t *testing.T) {
+	c := startCluster(t)
+	for i := range 3 {
+		c.start(t, i, func(cfg map[string]any) { cfg["shadow_wait_ms"] = 50 })
+	}
+	all := connect(t, c)
+	its, _, err := all.nodesOf(context.Background(), "raw.one", all.preferred("raw.one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := Connect([]string{c.addrs[its[0]]}, c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	b := cl.Standby("raw.one", "standby")
+	if err := b.Send(0, []byte("e0"), []byte("e0")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if i != its[0] {
+			c.kill(i)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := b.Flush(ctx); err == nil || b.Held() != 1 {
+		t.Fatalf("a fill on one node was taken (held %d, %v)", b.Held(), err)
+	}
+}
+
+// shadowsAnswered is a node's precog_requests_total{kind="shadow",outcome="ok"}, read from its
+// metrics listener at addr ("0" when it answered none).
+func shadowsAnswered(t *testing.T, addr string) string {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "GET /metrics HTTP/1.0\r\n\r\n")
+	var b strings.Builder
+	buf := make([]byte, 1<<16)
+	for {
+		n, err := conn.Read(buf)
+		b.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	const series = `precog_requests_total{kind="shadow",outcome="ok"} `
+	for _, l := range strings.Split(b.String(), "\n") {
+		if v, ok := strings.CutPrefix(l, series); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return "0"
+}

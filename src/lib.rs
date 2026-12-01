@@ -206,6 +206,22 @@ impl Client {
         &self.mc
     }
 
+    /// The standby of an A/B pair of collectors writing `stream`, as writer log `writer`
+    /// (`Standby`).
+    pub fn standby(&self, stream: &str, writer: &str) -> Standby {
+        Standby {
+            client: self.clone(),
+            log: LogId {
+                stream: stream.into(),
+                writer: writer.into(),
+                epoch: crate::clock::epoch_nanos(),
+            },
+            next_seq: 0,
+            held: Default::default(),
+            fills: vec![],
+        }
+    }
+
     /// A writer log of `stream` named `writer`, with a new epoch (time-based) per producer.
     /// A writer name is one producer at a time: once a node stores a batch of the newer, it
     /// takes none of an older producer's (spec/cursor/CursorBound.tla, Fence).
@@ -1094,6 +1110,107 @@ fn forget(cursor: &mut Cursor, rounds: &[Vec<Ends>]) {
     }
     for l in left {
         cursor.remove(&l);
+    }
+}
+
+/// The standby of an A/B pair of collectors that see the same events (crates/models/src/
+/// ab_dedup.rs): it sends each event's 8-byte dedup hash (a shadow) instead of the event, and
+/// the event in full only when the nodes want it, as an ordinary append (a fill). The active
+/// one is an ordinary `Producer` of the stream sending the same dedup ids. The stream's nodes
+/// must keep dedup (`dedup_window_ms`), and speak protocol 3. What it holds grows while its
+/// flushes keep failing (rule Keep: an event only it saw is let go of only once settled):
+/// `held` says how much.
+pub struct Standby {
+    client: Client,
+    /// Its fills' writer log, and the sequence the next fill takes.
+    log: LogId,
+    next_seq: u64,
+    /// Each event by its digest (`dedup_digest` of its key): its time, id and payload, held
+    /// until its shadow is answered and its fill, if wanted, acknowledged (rule Keep). What a
+    /// flush did not settle, the next sends again (rule Retry).
+    held: std::collections::HashMap<u64, (u64, Vec<u8>, Vec<u8>)>,
+    /// Fill batches sent and not acknowledged, with the digests each carries: settled only by
+    /// their own acknowledgement, on `copies` nodes, the same bytes sent again (rule
+    /// FillSettles); never by a shadow, which a node could match against the fill's copy while
+    /// it is on that node alone.
+    fills: Vec<(Bytes, Vec<u64>)>,
+}
+
+impl Standby {
+    /// Holds an event until a `flush` settles it. An event with no dedup id has no hash to
+    /// send: a `Producer` sends it.
+    pub fn send(&mut self, time_us: u64, dedup_id: &[u8], payload: &[u8]) -> Result<()> {
+        anyhow::ensure!(!dedup_id.is_empty(), "a standby's event needs a dedup id");
+        let h = proto::dedup_digest(&self.log.stream, &dedup_key(dedup_id));
+        (self.held).insert(h, (time_us, dedup_id.to_vec(), payload.to_vec()));
+        Ok(())
+    }
+
+    /// Events held, not yet settled.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Sends again any fill not yet acknowledged, then the shadow of every other event held,
+    /// appends those the nodes want, and lets go of each once it is settled: matched by a
+    /// stored copy, or filled and acknowledged. How many were filled anew. On an error what is
+    /// held stays held, and the next flush goes on from there.
+    // ponytail: one shadow at a time, each answered after the nodes' `shadow_wait_ms`; shadows
+    // in flight side by side if a standby's rate needs more than MAX_SHADOW events a wait
+    pub async fn flush(&mut self) -> Result<usize> {
+        let mc = self.client.mc.clone();
+        let stream = self.log.stream.clone();
+        // where the active's appends go (`home`): the stream's first node, so a shadow meets
+        // the dedup index its copies were checked in
+        let hashed = self.client.preferred(&stream);
+        let its = mc.nodes_of(&stream, hashed).await;
+        // (as many copies as the stream's nodes say, two at most, as a producer asks: more is
+        // refused, fewer settles a fill on one node, rule FillSettles)
+        let copies = match its.as_deref() {
+            Ok(its) if !its.is_empty() => its.len(),
+            _ => mc.node_count(),
+        };
+        let copies = copies.min(2) as u8;
+        let first = home(its, hashed).0;
+        while let Some((bytes, _)) = self.fills.first() {
+            mc.append(first, bytes, copies).await?;
+            self.settle_fill();
+        }
+        let hashes: Vec<u64> = self.held.keys().copied().collect();
+        let mut filled = 0;
+        for shadowed in hashes.chunks(proto::MAX_SHADOW) {
+            let (_, want) = mc.shadow(first, &stream, shadowed).await?;
+            let want: std::collections::HashSet<u64> = (want.into_iter())
+                .filter(|h| self.held.contains_key(h))
+                .collect();
+            // the rest matched a stored copy: settled
+            for h in shadowed.iter().filter(|h| !want.contains(h)) {
+                self.held.remove(h);
+            }
+            let want: Vec<u64> = want.into_iter().collect();
+            for part in want.chunks(MAX_BATCH_EVENTS) {
+                let keys: Vec<Vec<u8>> =
+                    (part.iter()).map(|h| dedup_key(&self.held[h].1)).collect();
+                let events: Vec<(u64, &[u8], &[u8])> = (part.iter().zip(&keys))
+                    .map(|(h, k)| (self.held[h].0, &k[..], &self.held[h].2[..]))
+                    .collect();
+                let bytes = Batch::encode_keyed(&self.log, self.next_seq, &events)?;
+                self.next_seq += part.len() as u64;
+                self.fills.push((bytes.clone(), part.to_vec()));
+                mc.append(first, &bytes, copies).await?;
+                self.settle_fill();
+                filled += part.len();
+            }
+        }
+        Ok(filled)
+    }
+
+    /// The oldest fill is acknowledged: its events are settled.
+    fn settle_fill(&mut self) {
+        let (_, hs) = self.fills.remove(0);
+        for h in hs {
+            self.held.remove(&h);
+        }
     }
 }
 
@@ -2337,5 +2454,208 @@ mod props {
                 prop_assert_eq!(&got, &want);
             }
         }
+    }
+}
+
+/// The SDK's `Standby` against a node that keeps a dedup index, as the node does
+/// (crates/models/src/ab_dedup.rs): rules Keep, Retry and FillSettles at the client.
+#[cfg(test)]
+mod model_standby {
+    use super::*;
+    use crate::proto::{Ack, AckStatus, Frame, Member};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// What the fake node saw: the shadows it answered, and each append's batch and copies.
+    #[derive(Default)]
+    struct Seen {
+        shadows: usize,
+        appends: Vec<Bytes>,
+        copies: Vec<u8>,
+    }
+
+    /// A node of protocol 3 holding `stored` ids of stream "s": it answers a shadow with the
+    /// hashes it holds no copy of, stores an append's keys, and acknowledges it, or answers
+    /// `Unknown` (fewer copies than asked) while `refuse` is set.
+    async fn node(
+        stored: &[&[u8]],
+        refuse: Arc<AtomicBool>,
+    ) -> (String, Arc<parking_lot::Mutex<Seen>>) {
+        node_saying(stored, refuse, true).await
+    }
+
+    /// `node`, naming itself as the stream's node or (`placed` false) none, as a cluster does
+    /// before it knows the stream's members.
+    async fn node_saying(
+        stored: &[&[u8]],
+        refuse: Arc<AtomicBool>,
+        placed: bool,
+    ) -> (String, Arc<parking_lot::Mutex<Seen>>) {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let index: std::collections::HashSet<u64> = (stored.iter())
+            .map(|id| proto::dedup_digest("s", &dedup_key(id)))
+            .collect();
+        let index = Arc::new(parking_lot::Mutex::new(index));
+        let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (index, s, refuse) = (index.clone(), s.clone(), refuse.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => {
+                                Frame::new(Kind::Ack, f.req_id, 3u32.to_le_bytes().to_vec().into())
+                            }
+                            Kind::Control => {
+                                let m = Member {
+                                    id: 0,
+                                    domain: String::new(),
+                                    addr: String::new(),
+                                };
+                                let nodes = if placed { vec![m] } else { vec![] };
+                                let r = ControlResp::Nodes { nodes };
+                                Frame::new(
+                                    Kind::ControlResp,
+                                    f.req_id,
+                                    serde_json::to_vec(&r).unwrap().into(),
+                                )
+                            }
+                            Kind::Shadow => {
+                                s.lock().shadows += 1;
+                                let (_, hs) = proto::decode_shadow(&f.body).unwrap();
+                                let want: Vec<u64> = (hs.into_iter())
+                                    .filter(|h| !index.lock().contains(h))
+                                    .collect();
+                                Frame::new(Kind::Want, f.req_id, proto::encode_want(&want))
+                            }
+                            _ => {
+                                let (copies, batch) = proto::decode_append(f.body.clone()).unwrap();
+                                s.lock().appends.push(batch.clone());
+                                s.lock().copies.push(copies);
+                                let b = Batch::parse(batch.clone()).unwrap();
+                                let refused = refuse.load(Ordering::SeqCst);
+                                if !refused {
+                                    for k in b.keys().flatten() {
+                                        index.lock().insert(proto::dedup_digest("s", k));
+                                    }
+                                }
+                                let status = if refused {
+                                    AckStatus::Unknown
+                                } else {
+                                    AckStatus::Ok
+                                };
+                                let ack = Ack {
+                                    status,
+                                    copies: 2,
+                                    nodes: 1,
+                                    crc: proto::batch_crc(&batch),
+                                };
+                                Frame::new(Kind::Ack, f.req_id, ack.encode())
+                            }
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Why: a fill asks for as many copies as the stream's nodes say, two at most, as a
+    /// producer's append does: a node refuses an append asking more copies than the stream has
+    /// nodes, so a standby of a stream kept on one node, by a client of several, asked two and
+    /// could never fill (its events held for good, rule Keep).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_fills_with_the_copies_its_stream_s_nodes_say() {
+        let (addr, seen) = node(&[], Arc::new(AtomicBool::new(false))).await;
+        let mut c = Client::connect(&[addr, "tcp://127.0.0.1:1".into()], "t").unwrap();
+        c.set_append_window(0).unwrap();
+        let mut b = c.standby("s", "b");
+        b.send(0, b"e0", &[0]).unwrap();
+        assert_eq!(b.flush().await.unwrap(), 1);
+        let copies = seen.lock().copies.clone();
+        assert!(
+            !copies.is_empty() && copies.iter().all(|&c| c == 1),
+            "{copies:?}"
+        );
+    }
+
+    /// Why: a stream's nodes not named yet (an empty answer) say nothing of its copies: a fill
+    /// asks as many as the client's nodes, two at most, as a producer does, never none, which
+    /// would settle a fill no node keeps (FillSettles).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_of_a_stream_no_node_names_yet_fills_with_the_client_s_copies() {
+        let (addr, seen) = node_saying(&[], Arc::new(AtomicBool::new(false)), false).await;
+        let mut c = Client::connect(&[addr, "tcp://127.0.0.1:1".into()], "t").unwrap();
+        c.set_append_window(0).unwrap();
+        let mut b = c.standby("s", "b");
+        b.send(0, b"e0", &[0]).unwrap();
+        let _ = b.flush().await;
+        let copies = seen.lock().copies.clone();
+        assert!(
+            !copies.is_empty() && copies.iter().all(|&c| c == 2),
+            "{copies:?}"
+        );
+    }
+
+    /// Why: a standby sends its events' hashes and its payloads only of what the node wants
+    /// (`Union`, `Once`): it holds each event until it is settled (Keep), fills only what no copy
+    /// holds, in sequence, and lets go of the rest; a fill whose outcome is unknown is sent
+    /// again byte for byte, and its events never shadowed again (FillSettles), however many
+    /// flushes it takes (Retry).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_holds_until_settled_and_sends_an_unknown_fill_again_as_it_was() {
+        let refuse = Arc::new(AtomicBool::new(false));
+        let (addr, seen) = node(&[b"e0", b"e1"], refuse.clone()).await;
+        let mut c = Client::connect(&[addr], "t").unwrap();
+        c.set_append_window(0).unwrap();
+        c.set_append_deadline(std::time::Duration::from_millis(300))
+            .unwrap();
+        let mut b = c.standby("s", "b");
+        for e in 0..4u8 {
+            b.send(u64::from(e), format!("e{e}").as_bytes(), &[e])
+                .unwrap();
+        }
+        assert_eq!(b.held(), 4);
+        assert_eq!(b.flush().await.unwrap(), 2, "e2 and e3: no copy holds them");
+        assert_eq!(b.held(), 0);
+        let keys = |batch: &Bytes| {
+            let b = Batch::parse(batch.clone()).unwrap();
+            let mut ks: Vec<Vec<u8>> = b.keys().flatten().map(|k| k.to_vec()).collect();
+            ks.sort();
+            (b.id.first_seq, ks)
+        };
+        let mut want = vec![dedup_key(b"e2"), dedup_key(b"e3")];
+        want.sort();
+        assert_eq!(keys(&seen.lock().appends[0]), (0, want));
+        // a fill the node does not acknowledge: held, and sent again as it was
+        b.send(5, b"e5", &[5]).unwrap();
+        refuse.store(true, Ordering::SeqCst);
+        assert!(b.flush().await.is_err());
+        assert_eq!(b.held(), 1);
+        refuse.store(false, Ordering::SeqCst);
+        assert_eq!(b.flush().await.unwrap(), 0, "the fill again, not a new one");
+        assert_eq!(b.held(), 0);
+        let s = seen.lock();
+        assert_eq!(s.shadows, 2, "no shadow of a filled event");
+        let fills: Vec<&Bytes> = s.appends.iter().skip(1).collect();
+        assert!(
+            fills.len() >= 2 && fills.iter().all(|f| *f == fills[0]),
+            "byte for byte"
+        );
+        assert_eq!(
+            keys(fills[0]),
+            (2, vec![dedup_key(b"e5")]),
+            "after the first fill's 2"
+        );
+        drop(s);
+        assert!(b.send(0, b"", b"x").is_err());
     }
 }

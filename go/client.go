@@ -545,6 +545,182 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 	}
 }
 
+// DedupDigest is an event's name in its stream's dedup index: xxh3 of its DedupKey, seeded by
+// the stream's own xxh3 (precog's proto::dedup_digest). A Standby's shadow names events by it.
+func DedupDigest(stream string, dedupID []byte) uint64 {
+	return xxh3.HashSeed(DedupKey(dedupID), xxh3.HashString(stream))
+}
+
+// shadowWait is the most a node's shadow_wait_ms may add to a shadow's answer.
+const shadowWait = 10 * time.Second
+
+// shadow sends a Standby's shadow of hashes to the stream's preferred node and then the others
+// in turn until one answers, and returns the hashes its want names. A node whose hello said a
+// protocol below 3 is passed over: it would close the connection on the kind.
+func (cl *Client) shadow(ctx context.Context, stream string, hashes []uint64) ([]uint64, error) {
+	body := encodeShadow(stream, hashes)
+	n := len(cl.addrs)
+	err := errors.New("precog: no node to send a shadow to")
+	for i := range n {
+		node := (cl.preferred(stream) + i) % n
+		var want []uint64
+		if want, err = cl.shadowAt(ctx, node, body); err == nil {
+			return want, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, err
+}
+
+func (cl *Client) shadowAt(ctx context.Context, node int, body []byte) ([]uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout+shadowWait)
+	defer cancel()
+	c, err := cl.link(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	if c.proto < 3 {
+		return nil, fmt.Errorf("precog: node %d speaks protocol %d: a shadow needs 3", node, c.proto)
+	}
+	f, err := c.call(ctx, kindShadow, body)
+	if err != nil {
+		cl.drop(node, c, err)
+		return nil, err
+	}
+	if f.kind != kindWant {
+		return nil, fmt.Errorf("precog: unexpected frame kind %d to a shadow", f.kind)
+	}
+	return decodeWant(f.body)
+}
+
+// Standby returns the standby of an A/B pair of collectors writing `stream` as writer log
+// `writer` (precog's crates/models/src/ab_dedup.rs). It mirrors the Rust SDK's Standby.
+func (cl *Client) Standby(stream, writer string) *Standby {
+	return &Standby{cl: cl, log: logID{stream, writer, uint64(time.Now().UnixNano())}, held: map[uint64]held{}}
+}
+
+// Standby sends each event's dedup hash (a shadow) instead of the event, and the event in full
+// only when the nodes want it, as an ordinary append (a fill). The active collector is an
+// ordinary Producer of the stream sending the same dedup ids. The stream's nodes must keep dedup
+// (dedup_window_ms) and speak protocol 3. What it holds grows while its Flushes keep failing
+// (an event only it saw is let go of only once settled): Held says how much. A Standby is not
+// safe for concurrent use.
+type Standby struct {
+	cl *Client
+	// its fills' writer log, and the sequence the next fill takes
+	log     logID
+	nextSeq uint64
+	// each event by its DedupDigest, held until its shadow is answered and its fill, if wanted,
+	// acknowledged; what a Flush did not settle, the next goes on with
+	held map[uint64]held
+	// fill batches sent and not acknowledged, with the digests each carries: settled only by
+	// their own acknowledgement, the same bytes sent again (rule FillSettles), never by a
+	// shadow, which a node could match against the fill's copy while it is on that node alone
+	fills []fill
+}
+
+type held struct {
+	timeUs      uint64
+	id, payload []byte
+}
+
+type fill struct {
+	batch  []byte
+	hashes []uint64
+}
+
+// Send holds an event until a Flush settles it. An event with no dedup id has no hash to send:
+// a Producer sends it.
+func (s *Standby) Send(timeUs uint64, dedupID, payload []byte) error {
+	if len(dedupID) == 0 {
+		return errors.New("precog: a standby's event needs a dedup id")
+	}
+	s.held[DedupDigest(s.log.Stream, dedupID)] = held{timeUs, append([]byte(nil), dedupID...), append([]byte(nil), payload...)}
+	return nil
+}
+
+// Held is how many events are held, not yet settled.
+func (s *Standby) Held() int { return len(s.held) }
+
+// Flush sends again any fill not yet acknowledged, then the shadow of every other event held,
+// appends those the nodes want, and lets go of each once it is settled: matched by a stored
+// copy, or filled and acknowledged. It returns how many were filled anew. On an error what is
+// held stays held, and the next Flush goes on from there.
+func (s *Standby) Flush(ctx context.Context) (int, error) {
+	// the stream's first node, where the active's appends go, and as many copies as the stream's
+	// nodes say, two at most (rule FillSettles: not the one of a cluster of one, for a client
+	// given one node of many; nor more than a stream on one node takes)
+	node, copies := s.cl.preferred(s.log.Stream), byte(min(len(s.cl.addrs), 2))
+	if its, n, err := s.cl.nodesOf(ctx, s.log.Stream, node); err == nil {
+		node, copies = its[0], byte(min(n, 2))
+	}
+	for len(s.fills) > 0 {
+		if err := s.cl.append(ctx, node, s.fills[0].batch, copies); err != nil {
+			return 0, err
+		}
+		s.settleFill()
+	}
+	hashes := make([]uint64, 0, len(s.held))
+	for h := range s.held {
+		hashes = append(hashes, h)
+	}
+	filled := 0
+	for len(hashes) > 0 {
+		shadowed := hashes[:min(len(hashes), maxShadow)]
+		hashes = hashes[len(shadowed):]
+		want, err := s.cl.shadow(ctx, s.log.Stream, shadowed)
+		if err != nil {
+			return filled, err
+		}
+		wanted := map[uint64]bool{}
+		for _, h := range want {
+			if _, ok := s.held[h]; ok {
+				wanted[h] = true
+			}
+		}
+		// the rest matched a stored copy: settled
+		for _, h := range shadowed {
+			if !wanted[h] {
+				delete(s.held, h)
+			}
+		}
+		ws := make([]uint64, 0, len(wanted))
+		for h := range wanted {
+			ws = append(ws, h)
+		}
+		for i := 0; i < len(ws); i += maxEvents {
+			part := ws[i:min(i+maxEvents, len(ws))]
+			events := make([]pending, len(part))
+			for j, h := range part {
+				e := s.held[h]
+				events[j] = pending{e.timeUs, DedupKey(e.id), e.payload}
+			}
+			b, err := encodeBatch(s.log, s.nextSeq, events, false)
+			if err != nil {
+				return filled, err
+			}
+			s.nextSeq += uint64(len(part))
+			s.fills = append(s.fills, fill{b, part})
+			if err := s.cl.append(ctx, node, b, copies); err != nil {
+				return filled, err
+			}
+			s.settleFill()
+			filled += len(part)
+		}
+	}
+	return filled, nil
+}
+
+// settleFill lets go of the oldest fill's events: it is acknowledged.
+func (s *Standby) settleFill() {
+	for _, h := range s.fills[0].hashes {
+		delete(s.held, h)
+	}
+	s.fills = s.fills[1:]
+}
+
 // Producer returns a writer log of `stream` named `writer`, with a new (time-based) epoch.
 // A Producer is not safe for concurrent use.
 func (cl *Client) Producer(stream, writer string) *Producer {
