@@ -451,9 +451,17 @@ type fetched struct {
 	*batch
 }
 
-// fetch is the batches of the log from seq that node from holds, up to their run's end.
+// fetchBound is the epoch of the run that holds seq, and where a fetch from it ends: the run's
+// end, no further than len, where the log is acknowledged (the owner's own run has no end, and
+// past len is an append whose outcome is unknown).
+func fetchBound(log [][2]uint64, len, seq uint64) (uint64, uint64) {
+	epoch, end := runOf(log, seq)
+	return epoch, min(end, len)
+}
+
+// fetch is the batches of the log from seq that node from holds, up to their run's end or len.
 func (o *Owner) fetch(ctx context.Context, from int, seq uint64, maxBytes uint32) ([]fetched, error) {
-	epoch, end := runOf(o.log, seq)
+	epoch, end := fetchBound(o.log, o.len, seq)
 	req := fetchLog{Op: "fetch_log", FromSeq: seq, MaxBytes: maxBytes}
 	req.Log.Stream, req.Log.Writer, req.Log.Epoch = o.stream, ownerWriter, epoch
 	body, _ := json.Marshal(req)

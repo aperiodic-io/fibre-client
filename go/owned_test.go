@@ -190,15 +190,30 @@ func TestANodeThatFailsIsPassedOverAndACopysAnswerCounted(t *testing.T) {
 // acceptor is a fake node that takes every owner's log and batch (a node with nothing to
 // refuse), and keeps what each request said acknowledged.
 type acceptor struct {
-	mu    sync.Mutex
-	held  uint64
-	acked []uint64
-	bad   []string
+	mu      sync.Mutex
+	held    uint64
+	batches [][]byte
+	acked   []uint64
+	bad     []string
 }
 
 func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if string(req["op"]) == `"fetch_log"` {
+		var f struct {
+			FromSeq uint64 `json:"from_seq"`
+		}
+		_ = json.Unmarshal([]byte(`{"from_seq":`+string(req["from_seq"])+`}`), &f)
+		var out []byte
+		for _, b := range a.batches {
+			if p, _ := parseBatch(b); p.end > f.FromSeq {
+				out = binary.LittleEndian.AppendUint32(out, uint32(len(b)))
+				out = append(out, b...)
+			}
+		}
+		return kindBatches, out
+	}
 	if string(req["op"]) == `"own"` {
 		var acked uint64
 		_ = json.Unmarshal(req["acked"], &acked) // (absent: 0, as serde's default)
@@ -217,6 +232,7 @@ func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 				a.bad = append(a.bad, string(b))
 			} else {
 				a.held = p.end
+				a.batches = append(a.batches, bytes)
 			}
 		}
 	}
@@ -367,4 +383,53 @@ func TestATakeoverHoldsEveryAcknowledgedEventAndFencesTheOwnerItSupersedes(t *te
 		t.Fatalf("third's append: %d %v", seq, err)
 	}
 	reads(third, 16)
+}
+
+// Why: an owner's fetch, for its reads and for a node it catches up, ends where its log is
+// acknowledged (Rust's a_fetch_ends_where_the_log_is_acknowledged): its own run has no end, so
+// an append whose outcome is unknown, held on a node, would otherwise be read past Len and
+// handed to a node behind.
+func TestAFetchEndsWhereTheLogIsAcknowledged(t *testing.T) {
+	log := [][2]uint64{{1, 0}, {2, 4}, {5, 6}}
+	for _, c := range []struct{ len, seq, epoch, end uint64 }{
+		{9, 2, 1, 4}, // an earlier run ends at the next run's start
+		{9, 4, 2, 6},
+		{9, 6, 5, 9}, // the owner's own run, at len
+		{6, 4, 2, 6},
+		{5, 4, 2, 5}, // len inside an earlier run
+	} {
+		if e, end := fetchBound(log, c.len, c.seq); e != c.epoch || end != c.end {
+			t.Fatalf("len %d seq %d: %d, %d", c.len, c.seq, e, end)
+		}
+	}
+}
+
+// Why: a poisoned owner's append, held on one node but acknowledged by no majority, is not
+// read: Read ends at Len.
+func TestAPoisonedOwnersUnacknowledgedBatchIsNotRead(t *testing.T) {
+	ok, flaky := &acceptor{}, &acceptor{}
+	var up atomic.Bool
+	up.Store(true)
+	addrs := []string{fakeOwned(t, 2, ok.answer), fakeOwned(t, 2, func(req map[string]json.RawMessage) (byte, []byte) {
+		if !up.Load() {
+			return kindError, []byte("node shutting down")
+		}
+		return flaky.answer(req)
+	})}
+	ctx := context.Background()
+	o, err := ownedClient(t, addrs...).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Append(ctx, []OwnedEvent{{1, []byte("acked")}}); err != nil {
+		t.Fatal(err)
+	}
+	up.Store(false)
+	if _, err := o.Append(ctx, []OwnedEvent{{2, []byte("unknown")}}); err == nil {
+		t.Fatal("acknowledged on 1 of 2")
+	}
+	got, err := o.Read(ctx, 0, 1<<20)
+	if err != nil || len(got) != 1 || string(got[0].Payload) != "acked" {
+		t.Fatalf("read %d events: %v", len(got), err)
+	}
 }
