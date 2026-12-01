@@ -36,7 +36,9 @@ class Fake:
     answer. `drop_mid`: the next tail message is cut in half and the connection with it.
     `drop()`: every open tail's connection goes. `mute`: a tail opened now hears nothing.
     `garble`: a tail's messages are not JSON. `cut_reads`: so many reads are answered 200 with
-    a body that does not parse."""
+    a body that does not parse. Owned streams: `owners` (name -> the newest claim's epoch,
+    whether this door holds its owner, the delete's floor), `restart()` (the door holds no
+    owner), `owned` (each owned append's headers, as sent)."""
 
     def __init__(self, page_size: int = 3):
         self.streams: dict[str, list[bytes]] = {}
@@ -46,6 +48,9 @@ class Fake:
         self.page_size, self.asked, self.garble, self.cut_reads = page_size, "", False, 0
         self.changed = threading.Condition()
         self.drops = 0
+        self.owners: dict[str, dict] = {}
+        self.owned: list[dict] = []
+        self.clock = EPOCH - 1000
         door = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,6 +80,10 @@ class Fake:
         self.server.shutdown()
         self.server.server_close()
 
+    def restart(self):
+        for o in self.owners.values():
+            o["held"] = False
+
     def drop(self):
         with self.changed:
             self.drops += 1
@@ -100,7 +109,7 @@ class Fake:
             prefix, after, limit = q.get("prefix", "acme/"), q.get("after", ""), int(q.get("limit", 100))
             names = sorted(n for n in self.streams if n.startswith(prefix) and n > after)
             return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
-        m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail)?", u.path)
+        m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail|/claim)?", u.path)
         if not m:
             return h.say(404, {"code": "not_found", "error": "no such request"})
         name, what = unquote(m[1]), m[2]
@@ -113,9 +122,41 @@ class Fake:
                 return h.say(429, {"code": "rate_limited", "error": "over the rate: try again"})
             self.streams.pop(name, None)
             self.deletes = getattr(self, "deletes", 0) + 1
+            if name in self.owners:
+                self.owners[name]["floor"] = EPOCH + 1
             if fault == "503-stored":
                 return h.say(503, {"code": "unavailable", "error": "no answer in time"})
             return h.say(200, {"deleted_below": EPOCH + 1})
+        if h.command == "POST" and what == "/claim":
+            fault = self.faults.pop(0) if self.faults else None
+            if fault == "429":
+                return h.say(429, {"code": "rate_limited", "error": "over the append rate: try again"})
+            o = self.owners.setdefault(name, {"floor": 0})
+            self.clock = max(self.clock, o["floor"]) + 1
+            o.update(epoch=self.clock, held=True)
+            return h.say(200, {"epoch": self.clock, "next_seq": len(self.streams.get(name, []))})
+        if h.command == "POST" and what == "/events" and "Precog-Owner-Epoch" in h.headers:
+            self.owned.append(dict(h.headers))
+            fault = self.faults.pop(0) if self.faults else None
+            if fault == "429":
+                return h.say(429, {"code": "rate_limited", "error": "over the append rate: try again"})
+            if fault == "400":
+                return h.say(400, {"code": "bad_request", "error": "not an encoded event"})
+            epoch, o = int(h.headers["Precog-Owner-Epoch"]), self.owners.get(name, {"floor": 0, "epoch": 0})
+            events = self.streams.setdefault(name, [])
+            if o["floor"] > epoch:
+                return h.say(404, {"code": "deleted", "error": "the stream is deleted", "deleted_below": o["floor"]})
+            if o["epoch"] > epoch:
+                return h.say(409, {"code": "fenced", "error": "fenced", "epoch": o["epoch"]})
+            if o["epoch"] != epoch or not o.get("held"):
+                return h.say(409, {"code": "reclaim", "error": "this gateway holds no owner of the stream at that epoch"})
+            expect = h.headers.get("Precog-Expect-Seq")
+            if expect is not None and int(expect) != len(events):
+                return h.say(409, {"code": "seq_mismatch", "error": "another next sequence number", "next_seq": len(events)})
+            events.append(body)
+            if fault == "503-stored":
+                return h.say(503, {"code": "unavailable", "error": "no answer in time"})
+            return h.say(200, {"epoch": epoch, "seq": len(events) - 1, "next_seq": len(events)})
         if h.command == "POST" and what == "/events":
             fault = self.faults.pop(0) if self.faults else None
             if fault == "429":

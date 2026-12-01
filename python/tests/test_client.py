@@ -3,7 +3,7 @@ import time
 import unittest
 
 from fake import EPOCH, Fake
-from precog import Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Unauthorized
+from precog import Deleted, Fenced, Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Reclaim, SeqMismatch, Unauthorized
 
 
 class Url(unittest.TestCase):
@@ -219,3 +219,98 @@ class Client(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Owned(unittest.TestCase):
+    def door(self):
+        s = Fake()
+        self.addCleanup(s.close)
+        return s, Precog(s.url, "good", backoff=0.001)
+
+    def test_a_claim_s_appends_take_the_next_sequence_numbers_under_its_epoch(self):
+        # Why: an owner's events take the stream's next sequence numbers under its claim's
+        # epoch, which the door knows it by. Each append says the epoch to the digit, the time
+        # it was given, and an expected sequence number only when asked to.
+        s, c = self.door()
+        c.append("acme/o", "before")
+        o = c.claim("acme/o")
+        self.assertGreater(o.epoch, 2**53)
+        self.assertEqual(o.next_seq, 1)
+        for seq in (1, 2):
+            self.assertEqual(o.append(f"e{seq}", time_us=7), {"epoch": o.epoch, "seq": seq, "next_seq": seq + 1})
+        self.assertEqual(o.next_seq, 3)
+        self.assertEqual(o.append("e3", expect_seq=3)["seq"], 3)
+        self.assertEqual(s.owned[0]["Precog-Owner-Epoch"], str(o.epoch))
+        self.assertEqual(s.owned[0]["Precog-Time-Us"], "7")
+        self.assertNotIn("Precog-Expect-Seq", s.owned[0])
+        self.assertEqual(s.owned[2]["Precog-Expect-Seq"], "3")
+        self.assertEqual(s.streams["acme/o"], [b"before", b"e1", b"e2", b"e3"])
+        # a client that kept its claim's epoch (another process) appends under it
+        again = c.owner("acme/o", o.epoch)
+        self.assertIsNone(again.next_seq)
+        self.assertEqual(again.append("e4")["seq"], 4)
+        self.assertEqual(again.next_seq, 5)
+
+    def test_each_refusal_of_an_owner_is_its_own_error_and_none_claims_again_by_itself(self):
+        # Why: each refusal asks something different of the caller: a newer claim took the
+        # stream, the door holds no owner of the epoch (claim again), the stream is not where
+        # the caller thought, the stream is gone. The SDK never claims again by itself: that
+        # would fence another writer.
+        s, c = self.door()
+        first = c.claim("acme/o")
+        first.append("a")
+        with self.assertRaises(SeqMismatch) as e:
+            first.append("b", expect_seq=0)
+        self.assertEqual((e.exception.status, e.exception.code, e.exception.next_seq), (409, "seq_mismatch", 1))
+        second = c.claim("acme/o")
+        with self.assertRaises(Fenced) as e:
+            first.append("late")
+        self.assertEqual((e.exception.code, e.exception.epoch), ("fenced", second.epoch))
+        s.restart()
+        with self.assertRaises(Reclaim) as e:
+            second.append("after a restart")
+        self.assertEqual((e.exception.status, e.exception.code), (409, "reclaim"))
+        self.assertEqual(s.owners["acme/o"]["epoch"], second.epoch, "no claim was made")
+        third = c.claim("acme/o")
+        self.assertEqual(third.next_seq, 1)
+        c.delete("acme/o")
+        with self.assertRaises(Deleted) as e:
+            third.append("gone")
+        self.assertEqual((e.exception.status, e.exception.deleted_below), (404, EPOCH + 1))
+        for E in (Fenced, Reclaim, SeqMismatch, Deleted):
+            self.assertTrue(issubclass(E, PrecogError))
+
+    def test_an_owner_s_append_is_sent_again_only_after_429(self):
+        # Why: an owner's append whose answer was lost may be stored; sent again, it would be a
+        # second event (or, at the door, a request behind an unknown outcome: reclaim).
+        s, c = self.door()
+        o = c.claim("acme/o")
+        s.faults.append("429")
+        self.assertEqual(o.append("a")["seq"], 0)
+        s.faults.append("503-stored")
+        with self.assertRaises(PrecogError) as e:
+            o.append("b")
+        self.assertEqual(e.exception.status, 503)
+        self.assertEqual(s.streams["acme/o"], [b"a", b"b"])
+
+    def test_an_encoding_owner_sends_each_event_encoded_for_its_claim_s_log(self):
+        # Why: an encoding owner's first event is a reset at the claim's next sequence number
+        # (the door checks the arena starts in the claim's log), and an event the door refused
+        # is not in the stream, so the next names none of its bytes.
+        from precog_codec import Encoder
+
+        s, c = self.door()
+        c.append("acme/o", "before")
+        o = c.claim("acme/o", encode=True)
+        want = Encoder()
+        a, b = b'{"call":1,"text":"hello"}', b'{"call":1,"text":"hello"},{"call":2}'
+        o.append(a)
+        o.append(b)
+        self.assertEqual(s.streams["acme/o"][1:], [want.encode(1, a), want.encode(2, b)])
+        self.assertEqual(s.owned[0]["Content-Type"], "application/x-precog-extents")
+        s.faults.append("400")
+        with self.assertRaises(PrecogError):
+            o.append(b"refused")
+        o.append(b)
+        self.assertEqual(s.streams["acme/o"][3], Encoder().encode(3, b))
+

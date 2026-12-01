@@ -1,5 +1,5 @@
 // Checked by `tsc` (CI, job `sdk-clients`), never run: the declarations say what the tests use.
-import { Forbidden, Precog, PrecogError, type Page } from '../index.js';
+import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Owner, type Page } from '../index.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
   const precog = new Precog({ url, key, retries: 3, backoffMs: 100, idleMs: 30_000 });
@@ -26,3 +26,21 @@ export async function session(url: string, key: string): Promise<string[]> {
   }
   return more ? bodies : [String(used.stored?.bytes)];
 }
+
+export async function owned(url: string, key: string): Promise<string> {
+  const precog = new Precog({ url, key });
+  const o: Owner = await precog.claim('acme/o', { encode: true });
+  const at: { epoch: bigint; seq: number; next_seq: number } = await o.append('{"call":0}', { expectSeq: o.nextSeq, timeUs: 1 });
+  const again: Owner = precog.owner('acme/o', o.epoch, { nextSeq: at.next_seq });
+  try {
+    await again.append(new Uint8Array([1]));
+  } catch (e) {
+    if (e instanceof Fenced) return String(e.epoch + 1n);
+    if (e instanceof SeqMismatch) return String(e.nextSeq + 1);
+    if (e instanceof Deleted) return String(e.deletedBelow);
+    if (!(e instanceof Reclaim)) throw e;
+  }
+  await o.close();
+  return String(o.epoch);
+}
+

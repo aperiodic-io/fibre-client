@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Unauthorized, sse } from '../index.js';
+import { Deleted, Fenced, Forbidden, Precog, PrecogError, QuotaExceeded, RateLimited, Reclaim, SeqMismatch, Unauthorized, sse } from '../index.js';
+import { Encoder } from '../codec.js';
 import { EPOCH, fake } from './fake.js';
 
 const text = (e) => new TextDecoder().decode(e.body);
@@ -219,3 +220,85 @@ test('a delete is not sent again after an answer that was lost', async (t) => {
   await c.delete('acme/s');
   assert.equal(s.deletes, 2);
 });
+
+// Why: an owner's events take the stream's next sequence numbers under its claim's epoch,
+// which the door knows it by. The epoch is nanoseconds, past 2^53: sent rounded, it names
+// no claim and every append is refused. Each append says the claim's epoch to the digit, the
+// time it was given, and an expected sequence number only when asked to.
+test("a claim's appends take the next sequence numbers under its exact epoch", async (t) => {
+  const [s, c] = await door(t);
+  await c.append('acme/o', 'before');
+  const o = await c.claim('acme/o');
+  assert.equal(typeof o.epoch, 'bigint');
+  assert.ok(o.epoch > 2n ** 53n);
+  assert.equal(o.nextSeq, 1);
+  for (const seq of [1, 2]) assert.deepEqual(await o.append(`e${seq}`, { timeUs: 7 }), { epoch: o.epoch, seq, next_seq: seq + 1 });
+  assert.equal(o.nextSeq, 3);
+  assert.equal((await o.append('e3', { expectSeq: 3 })).seq, 3);
+  assert.equal(s.owned[0]['precog-owner-epoch'], String(o.epoch));
+  assert.equal(s.owned[0]['precog-time-us'], '7');
+  assert.equal(s.owned[0]['precog-expect-seq'], undefined);
+  assert.equal(s.owned[2]['precog-expect-seq'], '3');
+  assert.deepEqual(s.streams.get('acme/o').map(String), ['before', 'e1', 'e2', 'e3']);
+  // a client that kept its claim's epoch (another process) appends under it
+  const again = c.owner('acme/o', o.epoch);
+  assert.equal(again.nextSeq, undefined);
+  assert.equal((await again.append('e4')).seq, 4);
+  assert.equal(again.nextSeq, 5);
+});
+
+// Why: each refusal of an owner asks something different of its caller: a newer claim took
+// the stream (stop, or claim again knowing it fences that one), the door holds no owner of
+// the epoch (claim again), the stream is not where the caller thought (read, then decide),
+// the stream is gone. Each is its own error with what the caller needs, epochs exact, and
+// the SDK never claims again by itself: that would fence another writer.
+test('each refusal of an owner is its own error, and none claims again by itself', async (t) => {
+  const [s, c] = await door(t);
+  const first = await c.claim('acme/o');
+  await first.append('a');
+  await assert.rejects(first.append('b', { expectSeq: 0 }), (e) => e instanceof SeqMismatch && e.status === 409 && e.code === 'seq_mismatch' && e.nextSeq === 1);
+  const second = await c.claim('acme/o');
+  await assert.rejects(first.append('late'), (e) => e instanceof Fenced && e.code === 'fenced' && e.epoch === second.epoch);
+  s.restart();
+  await assert.rejects(second.append('after a restart'), (e) => e instanceof Reclaim && e.status === 409 && e.code === 'reclaim');
+  assert.equal(s.owners.get('acme/o').epoch, second.epoch, 'no claim was made');
+  const third = await c.claim('acme/o');
+  assert.equal(third.nextSeq, 1);
+  await c.delete('acme/o');
+  await assert.rejects(third.append('gone'), (e) => e instanceof Deleted && e.status === 404 && e.deletedBelow === EPOCH + 1n);
+  for (const E of [Fenced, Reclaim, SeqMismatch, Deleted]) assert.ok(new E(409, 'x') instanceof PrecogError);
+});
+
+// Why: an owner's append whose answer was lost may be stored; sent again, it would be a
+// second event (or, at the door, a request behind an unknown outcome: reclaim). Only a
+// refusal before the door read it (429) is sent again.
+test("an owner's append is sent again only after 429", async (t) => {
+  const [s, c] = await door(t);
+  const o = await c.claim('acme/o');
+  s.faults.push('429');
+  assert.equal((await o.append('a')).seq, 0);
+  s.faults.push('503-stored');
+  await assert.rejects(o.append('b'), (e) => e.status === 503);
+  assert.deepEqual(s.streams.get('acme/o').map(String), ['a', 'b']);
+});
+
+// Why: an encoding owner sends what each event adds to its claim's log, whose arena the door
+// checks starts in that log: its first event is a reset at the claim's next sequence number.
+// An event the door refused is not in the stream, so the next event names none of its bytes.
+test("an encoding owner sends each event encoded for its claim's log", async (t) => {
+  const [s, c] = await door(t);
+  await c.append('acme/o', 'before');
+  const o = await c.claim('acme/o', { encode: true });
+  const want = new Encoder();
+  const [a, b] = ['{"call":1,"text":"hello"}', '{"call":1,"text":"hello"},{"call":2}'];
+  await o.append(a);
+  await o.append(b);
+  const sent = s.streams.get('acme/o').slice(1).map((x) => new Uint8Array(x));
+  assert.deepEqual(sent, [want.encode(1, new TextEncoder().encode(a)), want.encode(2, new TextEncoder().encode(b))]);
+  assert.equal(s.owned[0]['content-type'], 'application/x-precog-extents');
+  s.faults.push('400');
+  await assert.rejects(o.append('refused'), (e) => e.status === 400);
+  await o.append(b);
+  assert.deepEqual(new Uint8Array(s.streams.get('acme/o')[3]), new Encoder().encode(3, new TextEncoder().encode(b)));
+});
+

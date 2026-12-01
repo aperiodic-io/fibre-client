@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from typing import Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
-__all__ = ["Precog", "Writer", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited", "QuotaExceeded"]
+__all__ = ["Precog", "Writer", "Owner", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
+           "QuotaExceeded", "Fenced", "Reclaim", "SeqMismatch", "Deleted"]
 
 
 class PrecogError(Exception):
@@ -54,7 +55,29 @@ class QuotaExceeded(PrecogError):
     """507: the tenant is at its quota of stored bytes: delete streams."""
 
 
+class Fenced(PrecogError):
+    """409 `fenced`: a newer claim (`epoch`) took the stream over; this owner's appends are
+    refused for good."""
+
+
+class Reclaim(PrecogError):
+    """409 `reclaim`: the gateway holds no owner of this claim's epoch (it restarted, or this
+    is another gateway): nothing was stored. Claim again to go on, knowing that a claim
+    fences whoever claimed since."""
+
+
+class SeqMismatch(PrecogError):
+    """409 `seq_mismatch`: the stream's next sequence number (`next_seq`) is not the one the
+    append expected: nothing was stored."""
+
+
+class Deleted(PrecogError):
+    """404 `deleted`: the stream was deleted below `deleted_below` (an epoch)."""
+
+
 _TYPED = {401: Unauthorized, 403: Forbidden, 429: RateLimited, 507: QuotaExceeded}
+# (a status with several codes: the code says which)
+_CODED = {"fenced": Fenced, "reclaim": Reclaim, "seq_mismatch": SeqMismatch, "deleted": Deleted}
 # (no answer at all, or one that is not the service's last word)
 _NO_ANSWER = (OSError, http.client.HTTPException)
 
@@ -146,8 +169,12 @@ class Precog:
             body = json.loads(res.read())
             said, code = body["error"], body.get("code")
         except (ValueError, KeyError, TypeError, AttributeError):
-            said, code = f"HTTP {res.status}", None
-        return _TYPED.get(res.status, PrecogError)(res.status, said, code)
+            body, said, code = {}, f"HTTP {res.status}", None
+        e = _CODED.get(code, _TYPED.get(res.status, PrecogError))(res.status, said, code)
+        for field in ("epoch", "next_seq", "deleted_below"):
+            if field in body:
+                setattr(e, field, body[field])
+        return e
 
     def _ask(self, method: str, path: str, body: bytes | None, again, headers=None) -> dict:
         """One request, sent again while `again(status)` says its answer allows it (status 0:
@@ -193,6 +220,19 @@ class Precog:
         name and now, in nanoseconds; an epoch of 0 is one like any other)."""
         epoch = time.time_ns() if epoch is None else epoch
         return Writer(self, stream, writer or f"sdk-{uuid.uuid4().hex[:16]}", epoch)
+
+    def claim(self, stream: str, encode: bool = False) -> Owner:
+        """Takes `stream` over as its owner, at a new epoch, through the gateway, which holds
+        the owner for this claim's appends: see `Owner`. Every event below its `next_seq` is
+        acknowledged, and an owner of an older claim is fenced. With `encode`, its appends are
+        encoded."""
+        at = self._idempotent("POST", _path(stream) + "/claim")
+        return Owner(self, stream, at["epoch"], at["next_seq"], encode)
+
+    def owner(self, stream: str, epoch: int, next_seq: int | None = None, encode: bool = False) -> Owner:
+        """The owner of a claim of `stream` made before (by this process or another that kept
+        its `epoch`): no request until its first append."""
+        return Owner(self, stream, epoch, next_seq, encode)
 
     def read(self, stream: str, cursor: str = "", max_bytes: int | None = None) -> Page:
         """The events after `cursor` ("" is the stream's start), whole, and the position
@@ -313,3 +353,50 @@ class Writer:
                 self._send()
             self._pending = self._encode(body, time.time_ns() // 1000 if time_us is None else time_us)
             return self._send()
+
+
+class Owner:
+    """The owner of a claim of a stream (`Precog.claim`, `Precog.owner`): the gateway holds it,
+    under the claim's `epoch`. `next_seq`: the sequence number the next event takes, as far as
+    this owner knows (None for a claim made elsewhere, until its first append). Appends from
+    several threads go one after the other."""
+
+    def __init__(self, precog: Precog, stream: str, epoch: int, next_seq: int | None, encode: bool):
+        self._precog, self._path = precog, _path(stream) + "/events"
+        self.stream, self.epoch, self.next_seq = stream, epoch, next_seq
+        self._lock = threading.Lock()
+        if encode:
+            from precog_codec import Encoder
+
+            self._encoder = Encoder()
+        else:
+            self._encoder = None
+
+    def append(self, body: bytes | str, expect_seq: int | None = None, time_us: int | None = None) -> dict:
+        """Appends one event (a `str` is sent as UTF-8) at the stream's next sequence number,
+        of the time `time_us` (now, µs); with `expect_seq`, only at that one (`SeqMismatch`):
+        `epoch`, `seq`, `next_seq`. Sent again only after 429: one whose answer was lost may be
+        stored, and the gateway then answers this claim `Reclaim`."""
+        body = body.encode() if isinstance(body, str) else bytes(body)
+        time_us = time.time_ns() // 1000 if time_us is None else time_us
+        headers = {"Precog-Owner-Epoch": str(self.epoch), "Precog-Time-Us": str(time_us)}
+        if expect_seq is not None:
+            headers["Precog-Expect-Seq"] = str(expect_seq)
+        with self._lock:
+            if self._encoder:
+                headers["Content-Type"] = "application/x-precog-extents"
+                # (a claim made elsewhere, its next sequence not known here: a reset, and the
+                # next one too, from where it is told)
+                body = self._encoder.encode(self.next_seq or 0, body)
+                if self.next_seq is None:
+                    self._encoder.park()
+            try:
+                stored = self._precog._ask("POST", self._path, body, lambda s: s == 429, headers)
+            except BaseException:
+                # (an event not stored, or not known to be: the next one names none of its bytes)
+                if self._encoder:
+                    self._encoder.park()
+                raise
+            self.next_seq = stored["next_seq"]
+            return stored
+

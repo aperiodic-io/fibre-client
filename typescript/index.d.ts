@@ -14,6 +14,23 @@ export class Forbidden extends PrecogError {}
 export class RateLimited extends PrecogError {}
 /** 507: the tenant is at its quota of stored bytes: delete streams. */
 export class QuotaExceeded extends PrecogError {}
+/** 409 `fenced`: a newer claim took the stream over; this owner's appends are refused for good. */
+export class Fenced extends PrecogError {
+  /** The newer claim's epoch. */
+  readonly epoch: bigint;
+}
+/** 409 `reclaim`: the gateway holds no owner of this claim's epoch (restarted, or another
+ *  gateway); nothing was stored. Claim again to go on: a claim fences whoever claimed since. */
+export class Reclaim extends PrecogError {}
+/** 409 `seq_mismatch`: the stream's next sequence number is not the one expected; nothing stored. */
+export class SeqMismatch extends PrecogError {
+  readonly nextSeq: number;
+}
+/** 404 `deleted`: the stream was deleted. */
+export class Deleted extends PrecogError {
+  /** The epoch every claim and writer log below which is deleted. */
+  readonly deletedBelow: bigint;
+}
 
 /** An event as it was appended, and where it is stored. */
 export interface Event {
@@ -55,6 +72,21 @@ export interface Writer {
   readonly log: { writer: string; epoch: bigint; seq: number };
 }
 
+/** The owner of a claim of a stream (`Precog.claim`, `Precog.owner`): the gateway holds it. */
+export interface Owner {
+  readonly stream: string;
+  /** The claim's epoch: nanoseconds, a bigint, exact. */
+  readonly epoch: bigint;
+  /** The sequence number the next event takes, as far as this owner knows (undefined for an
+   *  owner of a claim made elsewhere, until its first append). */
+  readonly nextSeq: number | undefined;
+  /** Appends one event at the stream's next sequence number; with `expectSeq`, only there.
+   *  `timeUs`: the event's time, microseconds since 1970 (now). Sent again only after 429. */
+  append(body: string | Uint8Array, options?: { expectSeq?: number; timeUs?: number }): Promise<{ epoch: bigint; seq: number; next_seq: number }>;
+  /** Gives an encoding owner's encoder back. */
+  close(): Promise<void>;
+}
+
 export class Precog {
   constructor(options: {
     /** The service's URL. */
@@ -78,6 +110,11 @@ export class Precog {
    *  each under a key that names its batch: stored once however often it is sent. An append
    *  that failed is sent again before the next one. One append at a time. */
   writer(stream: string, options?: { writer?: string; epoch?: bigint }): Writer;
+  /** Takes the stream over as its owner at a new epoch; the gateway holds the owner. Every
+   *  event below `nextSeq` is acknowledged. `encode`: the owner's appends are encoded. */
+  claim(stream: string, options?: { encode?: boolean }): Promise<Owner>;
+  /** The owner of a claim made before, by its epoch (no request until its first append). */
+  owner(stream: string, epoch: bigint, options?: { nextSeq?: number; encode?: boolean }): Owner;
   /** The events after `cursor` ('' or none: the start). No events: the stream ends here. */
   read(stream: string, options?: { cursor?: string; maxBytes?: number }): Promise<Page>;
   /** Follows the stream; connects again from its last position when the connection drops.

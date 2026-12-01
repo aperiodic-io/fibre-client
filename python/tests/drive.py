@@ -3,6 +3,9 @@ CLI's arguments and environment:
     PRECOG_URL=... PRECOG_KEY=... python3 drive.py append|read|tail <stream> [file] | ls
     ... python3 drive.py encode <stream> <file>...   (each file by a writer, then each again
     by a second writer of the same log: every one a retry)
+    ... python3 drive.py claim|claim-encoded <stream> <file>...   (claims the stream, then
+    appends each file: prints the claim and each append as JSON, epochs as strings)
+    ... python3 drive.py owned <stream> <epoch> <file>   (appends under a claim made before)
 read and tail print an event a line, as a JSON string. A refusal ends it with status 3 and
 `error: <the error's class> <status>` on standard error."""
 
@@ -34,6 +37,15 @@ try:
             for i, name in enumerate(sys.argv[3:]):
                 with open(name, "rb") as f:
                     print(json.dumps(w.append(f.read(), time_us=i)))
+    elif op in ("claim", "claim-encoded"):
+        o = precog.claim(stream, encode=op == "claim-encoded")
+        print(json.dumps({"epoch": str(o.epoch), "next_seq": o.next_seq}))
+        for name in sys.argv[3:]:
+            with open(name, "rb") as f:
+                print(json.dumps({**o.append(f.read()), "epoch": str(o.epoch)}))
+    elif op == "owned":
+        with open(sys.argv[4], "rb") as f:
+            print(json.dumps(precog.owner(stream, int(file)).append(f.read())))
     elif op == "read":
         page = precog.read(stream)
         while page.events:
@@ -47,5 +59,6 @@ try:
     else:
         sys.exit(f"not an operation: {op}")
 except PrecogError as e:
-    print(f"error: {type(e).__name__} {e.status}", file=sys.stderr)
+    newer = f" {e.epoch}" if hasattr(e, "epoch") else ""
+    print(f"error: {type(e).__name__} {e.status}{newer}", file=sys.stderr)
     sys.exit(3)

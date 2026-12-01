@@ -22,6 +22,18 @@ export class Forbidden extends PrecogError {}
 export class RateLimited extends PrecogError {}
 /** 507: the tenant is at its quota of stored bytes: delete streams. */
 export class QuotaExceeded extends PrecogError {}
+/** 409 `fenced`: a newer claim (`epoch`, a bigint) took the stream over; this owner's
+ *  appends are refused for good. */
+export class Fenced extends PrecogError {}
+/** 409 `reclaim`: the gateway holds no owner of this claim's epoch (it restarted, or this is
+ *  another gateway): nothing was stored. Claim again to go on, knowing that a claim fences
+ *  whoever claimed since. */
+export class Reclaim extends PrecogError {}
+/** 409 `seq_mismatch`: the stream's next sequence number (`nextSeq`) is not the one the
+ *  append expected: nothing was stored. */
+export class SeqMismatch extends PrecogError {}
+/** 404 `deleted`: the stream was deleted below `deletedBelow` (a bigint, an epoch). */
+export class Deleted extends PrecogError {}
 
 import { Encoder } from './codec.js';
 
@@ -29,6 +41,17 @@ import { Encoder } from './codec.js';
 const dropped = new FinalizationRegistry((encoder) => encoder.free());
 
 const TYPED = { 401: Unauthorized, 403: Forbidden, 429: RateLimited, 507: QuotaExceeded };
+// (a status with several codes: the code says which)
+const CODED = { fenced: Fenced, reclaim: Reclaim, seq_mismatch: SeqMismatch, deleted: Deleted };
+
+/** The error a refusal of `status` with body `said` is, with what its body says beside. */
+function refusal(status, said) {
+  const e = new (CODED[said.code] ?? TYPED[status] ?? PrecogError)(status, said.error ?? `HTTP ${status}`, said.code);
+  if (said.epoch !== undefined) e.epoch = said.epoch;
+  if (said.next_seq !== undefined) e.nextSeq = said.next_seq;
+  if (said.deleted_below !== undefined) e.deletedBelow = said.deleted_below;
+  return e;
+}
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 /** A stream's name as it goes into a path: `/` stays (a name is a path under its prefix).
@@ -120,13 +143,11 @@ export class Precog {
         status = res.status;
         // (an answer of 200 that does not parse was cut on its way: no answer at all)
         if (res.ok) return parse(await res.text().finally(() => (status = 0)));
-        said = await res.json().catch(() => ({}));
+        said = await res.text().then(parse).catch(() => ({}));
       } catch (e) {
         if (tries >= this.#retries || !again(0)) throw e;
       }
-      if (status && (tries >= this.#retries || !again(status))) {
-        throw new (TYPED[status] ?? PrecogError)(status, said.error ?? `HTTP ${status}`, said.code);
-      }
+      if (status && (tries >= this.#retries || !again(status))) throw refusal(status, said);
       await sleep(this.#backoffMs * 2 ** tries);
     }
   }
@@ -217,6 +238,59 @@ export class Precog {
     return w;
   }
 
+  /** Takes `stream` over as its owner, at a new epoch, through the gateway, which holds the
+   *  owner for this claim's appends (`Owner`): every event below `nextSeq` is acknowledged,
+   *  and an owner of an older claim is fenced. With `encode`, its appends are encoded. */
+  async claim(stream, { encode = false } = {}) {
+    const at = await this.#idempotent('POST', `${path(stream)}/claim`);
+    return this.owner(stream, at.epoch, { nextSeq: at.next_seq, encode });
+  }
+
+  /** The owner of a claim of `stream` made before (by this process or another that kept its
+   *  `epoch`): no request until its first append. */
+  owner(stream, epoch, { nextSeq, encode = false } = {}) {
+    const at = `${path(stream)}/events`;
+    const encoder = encode ? new Encoder() : null;
+    let queue = Promise.resolve();
+    const append = async (body, { expectSeq, timeUs = Date.now() * 1000 } = {}) => {
+      body = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+      const headers = { ...this.#headers, 'precog-owner-epoch': String(epoch), 'precog-time-us': String(timeUs) };
+      if (expectSeq !== undefined) headers['precog-expect-seq'] = String(expectSeq);
+      if (encoder) {
+        headers['content-type'] = 'application/x-precog-extents';
+        // (a claim made elsewhere, its next sequence not known here: a reset, from the first)
+        body = encoder.encode(o.nextSeq ?? 0, body);
+        if (o.nextSeq === undefined) encoder.park();
+      }
+      try {
+        const stored = await this.#ask('POST', at, body, (status) => status === 429, headers);
+        o.nextSeq = stored.next_seq;
+        return stored;
+      } catch (e) {
+        // (an event not stored, or not known to be: the next one names none of its bytes)
+        encoder?.park();
+        throw e;
+      }
+    };
+    const o = {
+      stream,
+      epoch,
+      nextSeq,
+      /** Appends one event (a string is sent as UTF-8) at the stream's next sequence number,
+       *  of the time `timeUs` (now, µs); with `expectSeq`, only at that one (`SeqMismatch`).
+       *  Sent again only after 429: one whose answer was lost may be stored, and the gateway
+       *  then answers this claim `Reclaim`. Appends made at once go one after the other. */
+      append: (body, options) => {
+        const done = queue.then(() => append(body, options));
+        queue = done.catch(() => {});
+        return done;
+      },
+      /** Gives an encoding owner's encoder back once the appends made before settle. */
+      close: () => queue.then(() => encoder?.free()),
+    };
+    return o;
+  }
+
   /** The events after `cursor` ('' is the stream's start), whole, and the position after
    *  them. No events: the stream ends here, for now. */
   async read(stream, { cursor = '', maxBytes } = {}) {
@@ -242,8 +316,7 @@ export class Precog {
         const at = `${this.#url}${named}/tail?${new URLSearchParams({ cursor })}`;
         const res = await this.#fetch(at, { headers: this.#headers, signal: cut });
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-          const said = await res.json().catch(() => ({}));
-          throw new (TYPED[res.status] ?? PrecogError)(res.status, said.error ?? `HTTP ${res.status}`, said.code);
+          throw refusal(res.status, await res.text().then(parse).catch(() => ({})));
         }
         if (res.ok) {
           const [feed, text, reader] = [sse(), new TextDecoder(), res.body.getReader()];

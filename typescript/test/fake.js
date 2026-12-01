@@ -19,9 +19,13 @@ function event(body, seq) {
  *  append: '429' and '507' refuse it unstored, '503-stored' and 'reset-stored' store it and
  *  lose the answer. `s.dropMid`: the next tail message is cut in half and the connection
  *  with it. `s.drop()`: every open tail's connection goes. `s.mute`: a tail opened now hears nothing more.
- *  `s.garble`: a tail's messages are not JSON. */
+ *  `s.garble`: a tail's messages are not JSON. Owned streams: `s.owners` (name -> the newest
+ *  claim's epoch, whether this door holds its owner, the delete's floor), `s.restart()` (the
+ *  door holds no owner), `s.owned` (each owned append's headers, as sent). */
 export async function fake({ pageSize = 3 } = {}) {
-  const s = { streams: new Map(), keys: new Map(), key: 'good', faults: [], dropMid: false, appends: 0 };
+  const s = { streams: new Map(), keys: new Map(), key: 'good', faults: [], dropMid: false, appends: 0, owners: new Map(), owned: [] };
+  let clock = EPOCH - 1000n;
+  s.restart = () => s.owners.forEach((o) => (o.held = false));
   const tails = new Map();
   const page = (name, from) => {
     const got = (s.streams.get(name) ?? []).slice(from, from + pageSize);
@@ -43,7 +47,7 @@ export async function fake({ pageSize = 3 } = {}) {
       const names = [...s.streams.keys()].filter((n) => n.startsWith(prefix) && n > after).sort();
       return say(200, { streams: names.slice(0, limit), more: names.length > limit });
     }
-    const m = /^\/v1\/streams\/(.+?)(\/events|\/tail)?$/.exec(u.pathname);
+    const m = /^\/v1\/streams\/(.+?)(\/events|\/tail|\/claim)?$/.exec(u.pathname);
     if (!m) return say(404, { code: 'not_found', error: 'no such request' });
     const name = decodeURIComponent(m[1]);
     if (!name.startsWith('acme/')) return say(403, { code: 'forbidden', error: `forbidden: ${name}` });
@@ -53,8 +57,42 @@ export async function fake({ pageSize = 3 } = {}) {
       if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the rate: try again' });
       s.streams.delete(name);
       s.deletes = (s.deletes ?? 0) + 1;
+      if (s.owners.has(name)) s.owners.get(name).floor = EPOCH + 1n;
       if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
       return say(200, { deleted_below: EPOCH + 1n });
+    }
+    if (req.method === 'POST' && m[2] === '/claim') {
+      const fault = s.faults.shift();
+      if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the append rate: try again' });
+      const o = s.owners.get(name) ?? { floor: 0n };
+      clock = (clock > o.floor ? clock : o.floor) + 1n;
+      s.owners.set(name, { ...o, epoch: clock, held: true });
+      return say(200, { epoch: clock, next_seq: (s.streams.get(name) ?? []).length });
+    }
+    if (req.method === 'POST' && m[2] === '/events' && req.headers['precog-owner-epoch'] !== undefined) {
+      const parts = [];
+      req.on('data', (c) => parts.push(c));
+      req.on('end', () => {
+        s.owned.push(req.headers);
+        const fault = s.faults.shift();
+        if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the append rate: try again' });
+        if (fault === '400') return say(400, { code: 'bad_request', error: 'not an encoded event' });
+        const epoch = BigInt(req.headers['precog-owner-epoch']);
+        const o = s.owners.get(name);
+        const events = s.streams.get(name) ?? [];
+        if (o?.floor > epoch) return say(404, { code: 'deleted', error: 'the stream is deleted', deleted_below: o.floor });
+        if (o?.epoch > epoch) return say(409, { code: 'fenced', error: `fenced: an owner of epoch ${o.epoch} took the stream over`, epoch: o.epoch });
+        if (o?.epoch !== epoch || !o.held) return say(409, { code: 'reclaim', error: 'this gateway holds no owner of the stream at that epoch: claim it again' });
+        const expect = req.headers['precog-expect-seq'];
+        if (expect !== undefined && Number(expect) !== events.length) {
+          return say(409, { code: 'seq_mismatch', error: `the stream's next sequence number is ${events.length}`, next_seq: events.length });
+        }
+        events.push(Buffer.concat(parts));
+        s.streams.set(name, events);
+        if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
+        say(200, { epoch, seq: events.length - 1, next_seq: events.length });
+      });
+      return;
     }
     if (req.method === 'POST' && m[2] === '/events') {
       const parts = [];
