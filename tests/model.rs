@@ -1003,7 +1003,7 @@ mod model {
                     while let Ok(Some(f)) = precog_client::rpc::read_frame(&mut r, &mut buf).await {
                         let deleted = ControlResp::Deleted { epoch: 7 };
                         let (kind, body) = match f.kind {
-                            Kind::Hello => (Kind::Ack, vec![]),
+                            Kind::Hello => (Kind::Ack, 3u32.to_le_bytes().to_vec()),
                             Kind::Control => {
                                 (Kind::ControlResp, serde_json::to_vec(&deleted).unwrap())
                             }

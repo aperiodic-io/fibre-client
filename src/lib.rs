@@ -1495,7 +1495,9 @@ mod props {
                 let mut buf = bytes::BytesMut::new();
                 while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                     let out = match f.kind {
-                        Kind::Hello => Frame::new(Kind::Ack, f.req_id, Bytes::new()),
+                        Kind::Hello => {
+                            Frame::new(Kind::Ack, f.req_id, 3u32.to_le_bytes().to_vec().into())
+                        }
                         _ => {
                             let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
                             let done = FeedChanged {
@@ -1564,7 +1566,11 @@ mod props {
                                 Frame::new(Kind::ControlResp, f.req_id, body.into())
                             };
                             let out = match f.kind {
-                                Kind::Hello => Frame::new(Kind::Ack, f.req_id, Bytes::new()),
+                                Kind::Hello => Frame::new(
+                                    Kind::Ack,
+                                    f.req_id,
+                                    3u32.to_le_bytes().to_vec().into(),
+                                ),
                                 _ => match serde_json::from_slice(&f.body).unwrap() {
                                     Control::Floor { .. } if node == 0 => {
                                         r(ControlResp::Deleted { epoch: lag })
@@ -1744,7 +1750,11 @@ mod props {
                             Frame::new(Kind::ControlResp, f.req_id, body.into())
                         };
                         let out = match f.kind {
-                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                3u32.to_le_bytes().to_vec().into(),
+                            ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
                                 Control::Nodes { .. } => {
                                     let m = Member {
@@ -1802,7 +1812,11 @@ mod props {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                         let out = match f.kind {
-                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                3u32.to_le_bytes().to_vec().into(),
+                            ),
                             Kind::Control => {
                                 a.fetch_add(1, Ordering::SeqCst);
                                 let m = Member {
@@ -1876,7 +1890,11 @@ mod props {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                         let out = match f.kind {
-                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                3u32.to_le_bytes().to_vec().into(),
+                            ),
                             // (the copies asked are read; the append is never answered)
                             Kind::Append => {
                                 a.lock()
@@ -2077,7 +2095,11 @@ mod props {
                             |body: Vec<u8>| Frame::new(Kind::ControlResp, f.req_id, body.into());
                         let json = |r: ControlResp| resp(serde_json::to_vec(&r).unwrap());
                         let out = match f.kind {
-                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                3u32.to_le_bytes().to_vec().into(),
+                            ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
                                 Control::Nodes { .. } => {
                                     let m = Member {

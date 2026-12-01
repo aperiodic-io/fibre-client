@@ -28,8 +28,6 @@ struct Link {
     down_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// The smoothed round trip of the appends it answered, in µs (`Link::hedge`).
     srtt_us: std::sync::atomic::AtomicU64,
-    /// The protocol its last hello answer said (`PEER_PROTOCOL`): 0 until it is dialled.
-    protocol: std::sync::atomic::AtomicU32,
     /// Appends waiting for its next frame, and how many frames are unanswered (`append`).
     waiting: parking_lot::Mutex<(Vec<Waiting>, usize)>,
 }
@@ -51,7 +49,6 @@ impl Link {
             connecting: Default::default(),
             down_until: Default::default(),
             srtt_us: Default::default(),
-            protocol: Default::default(),
             waiting: Default::default(),
         })
     }
@@ -85,21 +82,18 @@ impl Link {
         }
         let dialled = dial(&self.addr, token, timeout).await;
         match &dialled {
-            Ok((c, protocol)) => {
-                // (before the connection is there to take: an append that finds it reads it)
-                self.protocol.store(*protocol, Ordering::Relaxed);
+            Ok(c) => {
                 *self.conn.lock() = Some(c.clone());
                 *self.down_until.lock() = None;
             }
             Err(_) => *self.down_until.lock() = Some(crate::clock::now() + DOWN),
         }
-        dialled.map(|(c, _)| c)
+        dialled
     }
 
     /// An append's answer from the node over `c`: in the next `Kind::AppendMany` frame to it,
     /// with every append waiting when that frame goes, at most `window` frames unanswered
-    /// (crates/models/src/append_many.rs); alone, as an `Append`, to a node whose hello said no
-    /// protocol, or with a window of 0.
+    /// (crates/models/src/append_many.rs); alone, as an `Append`, with a window of 0.
     async fn append(
         self: &Arc<Self>,
         c: &Arc<RpcClient>,
@@ -107,7 +101,7 @@ impl Link {
         window: usize,
         timeout: Duration,
     ) -> Result<Frame> {
-        if window == 0 || self.protocol.load(Ordering::Relaxed) < 2 {
+        if window == 0 {
             let t = crate::rpc::deadline(timeout, body.len());
             return self.timed(c, Kind::Append, body, t).await;
         }
@@ -236,8 +230,9 @@ impl Link {
     }
 }
 
-/// A new connection to the node at `addr`, past its hello, and the protocol its answer says.
-async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<(Arc<RpcClient>, u32)> {
+/// A new connection to the node at `addr`, past its hello; refused if its answer says a peer
+/// protocol below this one's (`peer_protocol`).
+async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClient>> {
     let c = crate::transport::connect(addr, timeout).await?;
     let hello = Hello {
         token: token.into(),
@@ -245,7 +240,8 @@ async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<(Arc<RpcCli
     };
     let hello = Bytes::from(serde_json::to_vec(&hello)?);
     let speaks = c.call(Kind::Hello, hello, timeout).await?;
-    Ok((Arc::new(c), peer_protocol(&speaks.body)))
+    peer_protocol(&speaks.body).with_context(|| format!("{addr}"))?;
+    Ok(Arc::new(c))
 }
 
 /// One attempt of an append at a node (`MeshClient::append`): Err if it was not sent (the
@@ -258,11 +254,8 @@ async fn attempt(
     timeout: Duration,
     body: Bytes,
     window: usize,
-) -> std::result::Result<Result<Frame>, String> {
-    let c = link
-        .conn(&token, timeout, true)
-        .await
-        .map_err(|e| e.to_string())?;
+) -> std::result::Result<Result<Frame>, anyhow::Error> {
+    let c = link.conn(&token, timeout, true).await?;
     let r = link.append(&c, body, window, timeout).await;
     Ok(r.and_then(RpcClient::answer))
 }
@@ -418,9 +411,7 @@ impl MeshClient {
     /// A new connection to node `i`, past its hello.
     async fn dial(&self, i: usize) -> Result<Arc<RpcClient>> {
         let addr = self.links.read()[i].addr.clone();
-        dial(&addr, &self.token, self.rpc_timeout)
-            .await
-            .map(|(c, _)| c)
+        dial(&addr, &self.token, self.rpc_timeout).await
     }
 
     /// The connection to node `i` (`Link::conn`).
@@ -471,8 +462,7 @@ impl MeshClient {
     /// A standby collector's shadow (crates/models/src/ab_dedup.rs) of `hashes` (`dedup_digest`
     /// of each event's dedup key), to node `preferred` and then the others in turn until one
     /// answers: the node that did, and the hashes its want names, whose payloads it asks for.
-    /// A node whose hello says a protocol below 3 is passed over (it would close the connection
-    /// on the kind). The answer waits the node's `shadow_wait_ms`: up to `SHADOW_WAIT` more
+    /// The answer waits the node's `shadow_wait_ms`: up to `SHADOW_WAIT` more
     /// than a request's timeout.
     pub async fn shadow(
         &self,
@@ -495,11 +485,6 @@ impl MeshClient {
     async fn shadow_at(&self, node: usize, body: Bytes) -> Result<Vec<u64>> {
         let c = self.link(node).await?;
         let link = self.links.read()[node].clone();
-        let speaks = link.protocol.load(Ordering::Relaxed);
-        anyhow::ensure!(
-            speaks >= 3,
-            "node {node} speaks protocol {speaks}: a shadow needs 3"
-        );
         let t = crate::rpc::deadline(self.rpc_timeout + SHADOW_WAIT, body.len());
         let f = RpcClient::answer(link.ask(&c, Kind::Shadow, body, t).await?)?;
         anyhow::ensure!(f.kind == Kind::Want, "unexpected {:?} to a shadow", f.kind);
@@ -548,12 +533,16 @@ impl MeshClient {
         let mut last_err = String::new();
         let mut unknown = false;
         let mut refused = None;
+        // a node of a peer protocol no release kept speaks: it was sent nothing, and is the
+        // answer only once nothing else may have stored the batch
+        let mut old: Option<anyhow::Error> = None;
         // the attempts in flight, each at its node, and when the newest one is hedged
         let (mut flying, mut busy) = (futures::stream::FuturesUnordered::new(), vec![]);
         let mut hedge = None;
         loop {
             let now = crate::clock::now();
-            if refused.is_none() && (flying.is_empty() || hedge.is_some_and(|t| now >= t)) {
+            let stop = refused.is_some() || old.is_some();
+            if !stop && (flying.is_empty() || hedge.is_some_and(|t| now >= t)) {
                 hedge = None;
                 // the next node not passed over and not sent it yet: a hedge's of `nodes`
                 let pool = match flying.is_empty() {
@@ -599,8 +588,10 @@ impl MeshClient {
             busy.retain(|&b| b != i);
             let r = r.unwrap_or_else(|e| Ok(Err(e.into())));
             match r.map(|f| f.and_then(|f| crate::proto::parse_frame_ack(&f))) {
+                // a deployment to fix, not a node to fail over from
+                Err(e) if e.root_cause().is::<OldProtocol>() => old = Some(e),
                 // (a node that cannot be reached was not sent the batch)
-                Err(e) => last_err = e,
+                Err(e) => last_err = e.to_string(),
                 Ok(Ok(ack)) if ack.is_success() => {
                     return Ok(Receipt {
                         ack,
@@ -616,6 +607,14 @@ impl MeshClient {
             }
             if !flying.is_empty() {
                 continue;
+            }
+            if let Some(e) = old {
+                if unknown {
+                    bail!(
+                        "append outcome unknown after {attempts} attempts: {last_err}, then {e:#}"
+                    );
+                }
+                return Err(e);
             }
             if let Some(ack) = refused {
                 if unknown {
@@ -1029,7 +1028,12 @@ mod props {
             while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                 let mut out = bytes::BytesMut::new();
                 if f.kind == Kind::Hello {
-                    Frame::new(Kind::Ack, f.req_id, Bytes::new()).encode_into(&mut out);
+                    Frame::new(
+                        Kind::Ack,
+                        f.req_id,
+                        Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                    )
+                    .encode_into(&mut out);
                 } else {
                     let ch: SubscribeMany = serde_json::from_slice(&f.body).unwrap();
                     if ch.add.iter().any(|s| s == "end") {
@@ -1284,13 +1288,15 @@ mod props {
     }
 
     /// What a stand-in node answers an append with: an ack, a conflict, nothing (frozen after
-    /// its hello), or `Unknown` to its first append and an ack to the others.
+    /// its hello), or `Unknown` to its first append and an ack to the others; or its hello with
+    /// no peer protocol (a node before frames), which a client refuses.
     #[derive(Clone, Copy, Debug)]
     enum Answer {
         Acks,
         Conflicts,
         Silent,
         UnknownFirst,
+        Old,
     }
 
     /// A stand-in node that answers each append as `how` says, after `delay`.
@@ -1315,20 +1321,26 @@ mod props {
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut r, &mut buf).await {
-                        let status = match (f.kind, how) {
-                            (Kind::Hello, _) | (_, Answer::Acks) => AckStatus::Ok,
-                            (_, Answer::Conflicts) => AckStatus::Conflict,
-                            (_, Answer::Silent) => continue,
-                            (_, Answer::UnknownFirst) => match first.swap(false, Ordering::Relaxed)
-                            {
+                        if f.kind == Kind::Hello {
+                            let body = match how {
+                                Answer::Old => Bytes::new(),
+                                _ => Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                            };
+                            let mut out = bytes::BytesMut::new();
+                            Frame::new(Kind::Ack, f.req_id, body).encode_into(&mut out);
+                            w.lock().await.write_all(&out).await.unwrap();
+                            continue;
+                        }
+                        let status = match how {
+                            Answer::Acks | Answer::Old => AckStatus::Ok,
+                            Answer::Conflicts => AckStatus::Conflict,
+                            Answer::Silent => continue,
+                            Answer::UnknownFirst => match first.swap(false, Ordering::Relaxed) {
                                 true => AckStatus::Unknown,
                                 false => AckStatus::Ok,
                             },
                         };
-                        let delay = match f.kind {
-                            Kind::Hello => Duration::ZERO,
-                            _ => Duration::from_millis(delay.load(Ordering::Relaxed)),
-                        };
+                        let delay = Duration::from_millis(delay.load(Ordering::Relaxed));
                         let w = w.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(delay).await;
@@ -1347,6 +1359,46 @@ mod props {
             }
         });
         addr
+    }
+
+    /// Why: a node of an older peer protocol refuses an append the client never sent it, but
+    /// that is the append's answer only if nothing else may have stored it: after an attempt
+    /// answered `Unknown` the outcome is unknown, and a hedge in flight to a node that stores
+    /// it is the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_node_s_refusal_answers_an_append_only_when_nothing_else_may_have_stored_it() {
+        let old = answering(Answer::Old, Duration::ZERO).await;
+        let unknown = answering(Answer::UnknownFirst, Duration::ZERO).await;
+        let mc = MeshClient::new(vec![unknown, old.clone()], "t".into()).unwrap();
+        let e = format!(
+            "{:#}",
+            mc.append(0, &batch(0, 0, 1).bytes, 1).await.unwrap_err()
+        );
+        assert!(
+            e.contains("outcome unknown") && e.contains("peer protocol 0"),
+            "{e}"
+        );
+        let slow = answering(Answer::Acks, Duration::from_millis(300)).await;
+        let mut mc = MeshClient::new(vec![slow, old], "t".into()).unwrap();
+        Arc::get_mut(&mut mc).unwrap().hedge_after = Duration::from_millis(10);
+        let r = mc.append(0, &batch(0, 0, 1).bytes, 1).await.unwrap();
+        assert_eq!(r.node, 0, "{r:?}");
+        let alone = MeshClient::new(
+            vec![answering(Answer::Old, Duration::ZERO).await],
+            "t".into(),
+        );
+        let e = format!(
+            "{:#}",
+            alone
+                .unwrap()
+                .append(0, &batch(0, 0, 1).bytes, 1)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            !e.contains("outcome unknown") && e.contains("peer protocol 0"),
+            "{e}"
+        );
     }
 
     /// Why (model test of client/MC_hedge): a hedged append settles as the nodes, tried in
@@ -1564,7 +1616,12 @@ mod props {
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                         let mut out = bytes::BytesMut::new();
                         if f.kind == Kind::Hello {
-                            Frame::new(Kind::Ack, f.req_id, Bytes::new()).encode_into(&mut out);
+                            Frame::new(
+                                Kind::Ack,
+                                f.req_id,
+                                Bytes::copy_from_slice(&PEER_PROTOCOL.to_le_bytes()),
+                            )
+                            .encode_into(&mut out);
                         } else {
                             sent.fetch_add(1, Ordering::Relaxed);
                             match t {
@@ -2007,23 +2064,27 @@ mod model_append_many {
         Batch::encode(&log, 0, &[(1, &b"x"[..])]).unwrap()
     }
 
-    /// Why: a node of a release before `Kind::Shadow` closes the connection on a kind it does
-    /// not know, failing every request on it (crates/models/src/ab_dedup.rs): a standby's shadow
-    /// goes only to a node whose hello says `PEER_PROTOCOL` 3 or above, the next in turn
-    /// otherwise, and is refused, saying why, when none does.
+    /// Why: a node whose hello says a peer protocol below this one's (none: a release before
+    /// frames of appends, which no release kept since is) would close the connection on a frame
+    /// of appends or a shadow, failing every request on it. The client refuses it at the hello,
+    /// naming the protocol it said and the one it speaks, and takes a node of this one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shadow_goes_only_to_a_node_that_speaks_its_protocol() {
+    async fn a_node_whose_hello_says_an_older_protocol_is_refused_naming_it() {
         let open = Arc::new(AtomicBool::new(true));
-        let (old, old_seen, _) = node(2, Fault::None, open.clone(), Duration::ZERO).await;
-        let (new, new_seen, _) = node(3, Fault::None, open.clone(), Duration::ZERO).await;
-        let mc = MeshClient::new(vec![old.clone(), new], "t".into()).unwrap();
-        let (at, want) = mc.shadow(0, "s", &[7, 9]).await.unwrap();
-        assert_eq!((at, want), (1, vec![7, 9]));
-        assert!(old_seen.lock().iter().all(|(k, _)| *k != Kind::Shadow));
-        assert!(new_seen.lock().iter().any(|(k, _)| *k == Kind::Shadow));
-        let mc = MeshClient::new(vec![old], "t".into()).unwrap();
-        let e = mc.shadow(0, "s", &[7]).await.unwrap_err();
-        assert!(format!("{e:#}").contains("protocol"), "{e:#}");
+        for old in [0, 1, 2] {
+            let (addr, seen, _) = node(old, Fault::None, open.clone(), Duration::ZERO).await;
+            let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
+            let e = format!("{:#}", mc.append(0, &batch(0), 1).await.unwrap_err());
+            assert!(
+                e.contains(&format!("peer protocol {old}")) && e.contains("speaks 3"),
+                "{e}"
+            );
+            assert!(seen.lock().is_empty(), "{old}: sent {:?}", seen.lock());
+        }
+        let (addr, _, _) = node(PEER_PROTOCOL, Fault::None, open, Duration::ZERO).await;
+        let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
+        assert!(mc.append(0, &batch(0), 1).await.is_ok());
+        assert_eq!(mc.shadow(0, "s", &[7, 9]).await.unwrap(), (0, vec![7, 9]));
     }
 
     proptest! {
@@ -2033,16 +2094,13 @@ mod model_append_many {
         /// `append_window` frames unanswered, and settles each from its own ack (the model's
         /// `ack_per_batch`). A client that matched an ack to another append, or took a short
         /// answer or a closed connection for acks, would acknowledge an append the node never
-        /// stored; one that sent the kind to a node of a version before it would have the
-        /// connection closed under every request on it. Each append is acknowledged with the ack
+        /// stored. Each append is acknowledged with the ack
         /// naming its own batch; a node never holds more than `window` of a connection's frames
         /// unanswered, a frame of one is an `Append`, and with no fault fewer frames than appends
         /// go (those waiting went together); a frame whose answer is
-        /// `Unknown` for an append, short or never comes has each of its appends retried; a node
-        /// whose hello says no protocol is sent an `Append` each.
+        /// `Unknown` for an append, short or never comes has each of its appends retried.
         #[test]
         fn each_append_gets_its_own_ack_and_those_waiting_go_together(
-            protocol in prop::sample::select(vec![0, PEER_PROTOCOL]),
             window in 1usize..4,
             n in 1usize..10,
             fault in prop::sample::select(vec![Fault::None, Fault::Unknown, Fault::Short, Fault::Close]),
@@ -2050,7 +2108,7 @@ mod model_append_many {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             rt.block_on(async {
                 let open = Arc::new(AtomicBool::new(false));
-                let (addr, seen, most) = node(protocol, fault, open.clone(), Duration::ZERO).await;
+                let (addr, seen, most) = node(PEER_PROTOCOL, fault, open.clone(), Duration::ZERO).await;
                 let mut client = MeshClient::new(vec![addr], String::new()).unwrap();
                 let c = Arc::get_mut(&mut client).unwrap();
                 // (no fault here waits a timeout: a held frame must not time out before its answer)
@@ -2080,15 +2138,11 @@ mod model_append_many {
                 for (k, parts) in &seen {
                     prop_assert_eq!(*k == Kind::Append, parts.len() == 1, "{:?}", k);
                 }
-                if protocol == 0 {
-                    prop_assert!(seen.iter().all(|(k, _)| *k == Kind::Append));
-                } else {
-                    let most = most.load(Ordering::Relaxed);
-                    prop_assert!(most <= window, "{} frames unanswered, window {}", most, window);
-                    // (two or more wait for the window: they go together)
-                    if matches!(fault, Fault::None) && n >= window + 2 {
-                        prop_assert!(seen.len() < n, "{} frames for {} appends", seen.len(), n);
-                    }
+                let most = most.load(Ordering::Relaxed);
+                prop_assert!(most <= window, "{} frames unanswered, window {}", most, window);
+                // (two or more wait for the window: they go together)
+                if matches!(fault, Fault::None) && n >= window + 2 {
+                    prop_assert!(seen.len() < n, "{} frames for {} appends", seen.len(), n);
                 }
                 Ok(())
             })?;

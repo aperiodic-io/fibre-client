@@ -153,8 +153,6 @@ type conn struct {
 	nextID uint64
 	err    error
 	done   chan struct{}
-	// the protocol its hello answer said: 2 and above take AppendMany
-	proto uint32
 	// appends waiting for its next AppendMany frame, and how many frames are unanswered
 	qmu     sync.Mutex
 	waiting []waiter
@@ -187,14 +185,21 @@ func dial(ctx context.Context, addr, token string) (*conn, error) {
 	go c.readLoop()
 	body, _ := json.Marshal(hello{Token: token})
 	// the node answers an accepted hello with an Ack of its protocol (empty before AppendMany)
-	// and closes the connection otherwise
+	// and closes the connection otherwise; one below this client's would close it on a frame of
+	// appends or a shadow, and no release kept is one
 	f, err := c.call(ctx, kindHello, body)
 	if err != nil {
 		c.fail(err)
 		return nil, fmt.Errorf("precog: hello to %s: %w", addr, err)
 	}
+	var proto uint32
 	if len(f.body) >= 4 {
-		c.proto = binary.LittleEndian.Uint32(f.body)
+		proto = binary.LittleEndian.Uint32(f.body)
+	}
+	if proto < peerProtocol {
+		err := fmt.Errorf("%w: %s: a node of peer protocol %d (0: its hello answer says none): this client speaks %d", ErrOldProtocol, addr, proto, peerProtocol)
+		c.fail(err)
+		return nil, err
 	}
 	return c, nil
 }
@@ -400,8 +405,8 @@ func (cl *Client) drop(i int, c *conn, err error) {
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
 // frame to it, with every append waiting when that frame goes, at most AppendWindow frames
-// unanswered (precog's crates/models/src/append_many.rs); alone, as an Append, to a node whose
-// hello said no protocol, or with a window of 0.
+// unanswered (precog's crates/models/src/append_many.rs); alone, as an Append, with a window
+// of 0.
 func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
@@ -409,7 +414,7 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 	if err != nil {
 		return frame{}, err
 	}
-	if cl.AppendWindow <= 0 || c.proto < 2 {
+	if cl.AppendWindow <= 0 {
 		return cl.call(ctx, i, kindAppend, body)
 	}
 	ch := make(chan answer, 1)
@@ -508,6 +513,10 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 	return 0, controlResp{}, fmt.Errorf("precog: no node answered: %w", err)
 }
 
+// ErrOldProtocol is a node whose hello answer says a peer protocol below this client's: it would
+// close the connection on a frame of appends or a shadow, and no release kept is one.
+var ErrOldProtocol = errors.New("precog: an older node")
+
 // ErrRefused is an append a node refused (a conflict, a rejection): none of the batch is stored.
 var ErrRefused = errors.New("precog: append refused")
 
@@ -520,11 +529,20 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 	n := len(cl.addrs)
 	node := preferred % n
 	var last error
+	// whether an attempt may have stored it: answered Unknown, or failed once it may have been sent
+	unknown := false
 	for attempt := 1; ; attempt++ {
 		f, err := cl.appendOnce(ctx, node, body)
 		switch {
+		case errors.Is(err, ErrOldProtocol):
+			// a deployment to fix, not a node to fail over from (it was sent nothing); the
+			// answer only if no attempt before may have stored it
+			if unknown {
+				return fmt.Errorf("precog: append outcome unknown after %d attempts: %v, then %w", attempt, last, err)
+			}
+			return err
 		case err != nil:
-			last = err
+			last, unknown = err, true
 		case f.kind != kindAck || len(f.body) != 10:
 			last = fmt.Errorf("precog: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
 		case f.body[0] <= 1: // Ok, Duplicate
@@ -532,6 +550,7 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 		case f.body[0] == 2 || f.body[0] == 4: // Conflict, Rejected
 			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
 		default: // Unknown: fewer copies than asked; retry
+			unknown = true
 			last = fmt.Errorf("precog: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
 		if ctx.Err() != nil {
@@ -558,7 +577,7 @@ const shadowWait = 10 * time.Second
 
 // shadow sends a Standby's shadow of hashes to the stream's preferred node and then the others
 // in turn until one answers, and returns the hashes its want names. A node whose hello said a
-// protocol below 3 is passed over: it would close the connection on the kind.
+// protocol below 3 is refused when it is dialled (ErrOldProtocol), and the next one tried.
 func (cl *Client) shadow(ctx context.Context, stream string, hashes []uint64) ([]uint64, error) {
 	body := encodeShadow(stream, hashes)
 	n := len(cl.addrs)
@@ -582,9 +601,6 @@ func (cl *Client) shadowAt(ctx context.Context, node int, body []byte) ([]uint64
 	c, err := cl.link(ctx, node)
 	if err != nil {
 		return nil, err
-	}
-	if c.proto < 3 {
-		return nil, fmt.Errorf("precog: node %d speaks protocol %d: a shadow needs 3", node, c.proto)
 	}
 	f, err := c.call(ctx, kindShadow, body)
 	if err != nil {

@@ -33,14 +33,16 @@ const (
 	// a live feed of a set of streams: its first frame opens it, later ones on its req_id
 	// change the set (#273)
 	kindSubscribeMany = 12
-	// several appends to one node in one frame, one ack each in order; sent only to a node whose
-	// hello answer says protocol 2 or above (precog's crates/models/src/append_many.rs)
+	// several appends to one node in one frame, one ack each in order (precog's
+	// crates/models/src/append_many.rs)
 	kindAppendMany = 14
 	// a standby collector's events by their dedup hashes alone, answered by a want of the
-	// hashes the node asks the payloads of; sent only to a node whose hello answer says
-	// protocol 3 or above (precog's crates/models/src/ab_dedup.rs)
+	// hashes the node asks the payloads of (precog's crates/models/src/ab_dedup.rs)
 	kindShadow = 15
 	kindWant   = 16
+	// the peer protocol this client speaks, as precog's PEER_PROTOCOL (crates/wire/src/proto.rs):
+	// a node whose hello answer says less is refused
+	peerProtocol = 3
 	// the most hashes a shadow or a want carries
 	maxShadow = 1 << 16
 

@@ -687,21 +687,19 @@ pub enum Kind {
     /// Several replicates to one peer in one frame (docs/AGENT-APPENDS-PLAN.md, item 4;
     /// crates/models/src/replicate_many.rs), `encode_replicate_many`'s body, answered by one
     /// `Ack` frame of one ack per batch, in order (`encode_acks`). Each batch is taken exactly as
-    /// a `Replicate` of it would be: only the frame is shared. Sent only to a peer whose hello
-    /// answer says `PEER_PROTOCOL` 1 or above: a node of a version before it closes the
-    /// connection on an unknown kind.
+    /// a `Replicate` of it would be: only the frame is shared. Every peer speaks it: one whose
+    /// hello answer says a `PEER_PROTOCOL` below 1 is refused (`peer_protocol`).
     ReplicateMany = 13,
     /// Several appends to one node in one frame (docs/AGENT-APPENDS-PLAN.md, item 5;
     /// crates/models/src/append_many.rs), `encode_append_many`'s body, answered by one `Ack`
     /// frame of one ack per append, in order (`encode_acks`). Each append is served exactly as
-    /// an `Append` of it would be: only the frame is shared. Sent only to a node whose hello
-    /// answer says `PEER_PROTOCOL` 2 or above: a node of a version before it closes the
-    /// connection on an unknown kind.
+    /// an `Append` of it would be: only the frame is shared. Every node speaks it: one whose
+    /// hello answer says a `PEER_PROTOCOL` below 2 is refused (`peer_protocol`).
     AppendMany = 14,
     /// A standby collector's events named by their dedup hashes alone (crates/models/src/
     /// ab_dedup.rs), `encode_shadow`'s body, answered once by a `Want` on its req_id: the
     /// hashes the node matched no stored copy of, whose payloads it asks for as an ordinary
-    /// append. Sent only to a node whose hello answer says `PEER_PROTOCOL` 3 or above.
+    /// append. Every node speaks it (`PEER_PROTOCOL` 3).
     Shadow = 15,
     /// A node's answer to a `Shadow` (`encode_want`'s body): the shadow's hashes it asks the
     /// payloads of; none, every one matched a durable copy.
@@ -781,15 +779,36 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 
 /// The protocol this version speaks, in a node's answer to a hello, a peer's or a client's
 /// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
-/// answers with an empty body: 0.
+/// answered with an empty body: 0.
 /// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`. 3: `Kind::Shadow` and `Kind::Want`.
 pub const PEER_PROTOCOL: u32 = 3;
 
-/// The peer protocol a hello's answer says (`PEER_PROTOCOL`): 0 for an empty one.
-pub fn peer_protocol(answer: &[u8]) -> u32 {
-    answer
-        .get(..4)
-        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+/// A node whose hello answer says a peer protocol below this one's (`peer_protocol`).
+#[derive(Debug)]
+pub struct OldProtocol(pub u32);
+
+impl std::fmt::Display for OldProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a node of peer protocol {} (0: its hello answer says none): this node speaks \
+             {PEER_PROTOCOL}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OldProtocol {}
+
+/// The peer protocol a hello's answer says (`PEER_PROTOCOL`; 0 for an empty one), refused
+/// below this one's (`OldProtocol`): such a node closes the connection on a kind it does not
+/// know, and no release kept is one (features/upgrade.feature).
+pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
+    let v = (answer.get(..4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    match v >= PEER_PROTOCOL {
+        true => Ok(v),
+        false => Err(OldProtocol(v).into()),
+    }
 }
 
 /// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
@@ -2105,13 +2124,20 @@ mod props {
             prop_assert_eq!(&encode_replicate_many(origin, &batches)[..], &reference[..]);
         }
 
-        /// Why: an origin sends `ReplicateMany` only to a peer whose hello answer says it knows
-        /// it; a node of a version before it answers with an empty body, and one that is sent
-        /// the kind closes the connection, failing every request on it.
+        /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
+        /// the connection on a frame it does not know, failing every request on it. A hello
+        /// answer says its protocol, taken from this one's on and refused below it, naming it.
         #[test]
-        fn a_hello_answer_says_its_peer_protocol_and_an_empty_one_says_0(v in any::<u32>()) {
-            prop_assert_eq!(peer_protocol(&v.to_le_bytes()), v);
-            prop_assert_eq!(peer_protocol(&[]), 0);
+        fn a_hello_answer_says_its_peer_protocol_and_one_below_this_one_s_is_refused(v in any::<u32>()) {
+            match peer_protocol(&v.to_le_bytes()) {
+                Ok(p) => prop_assert!(p == v && v >= PEER_PROTOCOL),
+                Err(e) => {
+                    prop_assert!(v < PEER_PROTOCOL);
+                    prop_assert!(e.to_string().contains(&format!("peer protocol {v} ")), "{}", e);
+                }
+            }
+            let e = peer_protocol(&[]).unwrap_err().to_string();
+            prop_assert!(e.contains("peer protocol 0") && e.contains("speaks 3"), "{}", e);
         }
     }
 

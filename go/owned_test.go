@@ -98,7 +98,8 @@ func TestARefusalReadsAsTheNodeSaysItAndTheDecidingOneIsTold(t *testing.T) {
 	}
 }
 
-// fakeOwned is a node over TCP (clients/rust's props `fake`): it answers a hello, `Nodes` with
+// fakeOwned is a node over TCP (clients/rust's props `fake`): it answers a hello with the peer
+// protocol, `Nodes` with
 // `members` members, and every other control request as `answer` says, given its JSON.
 func fakeOwned(t *testing.T, members int, answer func(req map[string]json.RawMessage) (byte, []byte)) string {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -125,6 +126,10 @@ func fakeOwned(t *testing.T, members int, answer func(req map[string]json.RawMes
 						return
 					}
 					kind, out := byte(kindAck), []byte(nil)
+					if hdr[4] == kindHello {
+						// (with the protocol: a node that says less is refused)
+						out = binary.LittleEndian.AppendUint32(nil, peerProtocol)
+					}
 					if hdr[4] == kindControl {
 						var req map[string]json.RawMessage
 						_ = json.Unmarshal(body, &req)

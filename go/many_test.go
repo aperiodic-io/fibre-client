@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,11 +16,13 @@ import (
 // fakeNode answers a hello with `protocol` (an empty body for 0), and an Append and an
 // AppendMany as a node does, one ack per append: one whose batch starts with 'u' is answered
 // Unknown in an AppendMany, Ok alone. fail: how the first AppendMany fails ("" none, "error",
-// "short": one ack too few). hold: how long its first answer waits.
+// "short": one ack too few). hold: how long its first answer waits. unknown: an Append is
+// answered Unknown too.
 type fakeNode struct {
 	protocol uint32
 	fail     string
 	hold     time.Duration
+	unknown  bool
 
 	mu      sync.Mutex
 	alone   map[string]int // batches appended alone
@@ -88,7 +92,11 @@ func (n *fakeNode) conn(c net.Conn) {
 				if first {
 					time.Sleep(n.hold)
 				}
-				answer(kindAck, id, ack(0))
+				if n.unknown {
+					answer(kindAck, id, ack(3))
+				} else {
+					answer(kindAck, id, ack(0))
+				}
 			}()
 		case kindAppendMany:
 			var batches []string
@@ -155,7 +163,7 @@ func TestAppendsWaitingForANodeShareAFrameAndAnUnknownOneIsRetried(t *testing.T)
 	// not retried) or one that waits (in a frame: retried until it is answered). Which one went
 	// first was the goroutines' order before, and the first going alone failed the count.
 	for _, u := range []int{0, 7} {
-		n := &fakeNode{protocol: 2, alone: map[string]int{}, hold: 100 * time.Millisecond}
+		n := &fakeNode{protocol: 3, alone: map[string]int{}, hold: 100 * time.Millisecond}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
 		cl.AppendWindow = 1
@@ -214,7 +222,7 @@ func TestEachAppendOfAFailedFrameIsRetried(t *testing.T) {
 	// Why: a frame whose answer is an error, or not one ack per append, settles none of its
 	// appends: each is retried, and none is taken as stored from another's ack.
 	for _, fail := range []string{"error", "short"} {
-		n := &fakeNode{protocol: 2, fail: fail, alone: map[string]int{}, hold: 50 * time.Millisecond}
+		n := &fakeNode{protocol: 3, fail: fail, alone: map[string]int{}, hold: 50 * time.Millisecond}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
 		cl.AppendWindow = 1
@@ -230,15 +238,38 @@ func TestEachAppendOfAFailedFrameIsRetried(t *testing.T) {
 	}
 }
 
-func TestANodeWhoseHelloSaysNoProtocolIsSentAnAppendEach(t *testing.T) {
-	// Why: a node of a version before AppendMany closes the connection on the kind, failing
-	// every request on it; its hello answer is empty.
-	n := &fakeNode{alone: map[string]int{}, hold: 50 * time.Millisecond}
-	a := n.serve(t)
-	cl, _ := Connect([]string{a}, "t")
-	defer cl.Close()
-	appendAll(t, cl, 16, func(int) bool { return false })
-	if len(n.many) != 0 || len(n.alone) != 16 {
-		t.Fatalf("frames %v, %d alone", n.many, len(n.alone))
+func TestANodeWhoseHelloSaysAnOlderProtocolIsRefusedNamingIt(t *testing.T) {
+	// Why: a node whose hello says a protocol below this client's (none: a release before
+	// AppendMany, which no release kept since is) closes the connection on a frame of appends
+	// or a shadow, failing every request on it. The client refuses it at the hello, naming the
+	// protocol it said and the one it speaks, and sends it nothing.
+	for _, old := range []uint32{0, 1, 2} {
+		n := &fakeNode{protocol: old, alone: map[string]int{}}
+		a := n.serve(t)
+		cl, _ := Connect([]string{a}, "t")
+		err := cl.append(context.Background(), 0, []byte("b0"), 2)
+		cl.Close()
+		want := fmt.Sprintf("peer protocol %d", old)
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "speaks 3") {
+			t.Fatalf("protocol %d: %v", old, err)
+		}
+		if len(n.many) != 0 || len(n.alone) != 0 {
+			t.Fatalf("protocol %d: frames %v, %d alone", old, n.many, len(n.alone))
+		}
+	}
+}
+
+func TestAnOlderNodesRefusalAnswersAnAppendOnlyWhenNothingElseMayHaveStoredIt(t *testing.T) {
+	// Why: a node of an older peer protocol was sent nothing, but once an earlier attempt was
+	// answered Unknown (or failed after it was sent) the append may be stored: its outcome is
+	// unknown, not refused.
+	unknown := (&fakeNode{protocol: 3, unknown: true, alone: map[string]int{}}).serve(t)
+	old := (&fakeNode{alone: map[string]int{}}).serve(t)
+	cl, _ := Connect([]string{unknown, old}, "t")
+	cl.AppendWindow = 0
+	err := cl.append(context.Background(), 0, []byte("b0"), 2)
+	cl.Close()
+	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || !strings.Contains(err.Error(), "peer protocol 0") {
+		t.Fatalf("%v", err)
 	}
 }

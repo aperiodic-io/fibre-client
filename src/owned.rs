@@ -165,6 +165,12 @@ impl Owner {
         self.len == 0
     }
 
+    /// An append's outcome is not known (it failed, or was dropped mid-flight): the owner
+    /// appends nothing more, and its caller takes over again.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Appends `events` (time in µs, payload) at the next sequence numbers: the first of them
     /// once a majority of the stream's nodes hold the log through it. An owner superseded at a
     /// majority is refused (`Refused::Fenced`) and stores nothing a reader will read. An
@@ -183,6 +189,9 @@ impl Owner {
         let b = Batch::encode(&log, seq, events)?;
         let end = seq + events.len() as u64;
         let own = self.own(Some(b.to_vec()));
+        // (until the outcome is known: an append dropped mid-flight may be on some nodes, and
+        // other bytes at its number would be a second log of the epoch)
+        self.poisoned = true;
         let answers = futures_lite(self.held.iter().map(|&(n, _)| self.ask(n, &own))).await;
         let (mut got, mut why) = (0, vec![]);
         for (i, a) in answers.into_iter().enumerate() {
@@ -206,10 +215,9 @@ impl Owner {
             }
         }
         if got < self.need {
-            self.poisoned = true;
             return Err(refused(why, got, self.need));
         }
-        self.len = end;
+        (self.len, self.poisoned) = (end, false);
         Ok(seq)
     }
 
@@ -442,7 +450,11 @@ mod props {
                     let mut buf = bytes::BytesMut::new();
                     while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
                         let out = match f.kind {
-                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Hello => Frame::new(
+                                Kind::Hello,
+                                f.req_id,
+                                3u32.to_le_bytes().to_vec().into(),
+                            ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
                                 Control::Nodes { .. } => {
                                     let here = Member {
