@@ -1266,8 +1266,8 @@ pub enum Control {
         from: u64,
         max: u32,
         incarnation: u64,
-        /// The binary format of the answer the asker reads (`INVENTORY_FORMAT`): 0, as a node
-        /// of a release before it sends (none), reads JSON.
+        /// The binary format of the answer the asker reads (`INVENTORY_FORMAT`). Another, or
+        /// none (0: a node before the binary format, which read JSON), is refused.
         #[serde(default)]
         format: u8,
         /// This boot of the asker (its `Inventory::incarnation`): a log it acknowledged whole
@@ -1506,8 +1506,8 @@ impl ControlResp {
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
-/// asks for by the request's `format`. A peer that does not (a release before it) is answered in
-/// JSON, which `Inventory::decode` reads too.
+/// asks for by the request's `format`. An ask for another (a node before it asked for JSON, #356)
+/// is refused, and so is an answer in JSON (`Inventory::decode`).
 pub const INVENTORY_FORMAT: u8 = 1;
 const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
 
@@ -1522,18 +1522,11 @@ pub struct Inventory {
     pub logs: Vec<Frontier>,
 }
 
-impl Control {
-    /// Whether the answer goes in binary: an inventory whose asker reads `INVENTORY_FORMAT`.
-    pub fn binary_answer(&self) -> bool {
-        matches!(self, Control::Inventory { format, .. } if *format >= INVENTORY_FORMAT)
-    }
-}
-
 impl ControlResp {
-    /// The answer's body: an inventory in binary if `binary` (`Control::binary_answer`), else JSON.
-    pub fn encode(&self, binary: bool) -> serde_json::Result<Vec<u8>> {
+    /// The answer's body: an inventory in binary (`INVENTORY_FORMAT`), any other in JSON.
+    pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
         match self {
-            ControlResp::Inventory(inv) if binary => Ok(inv.encode()),
+            ControlResp::Inventory(inv) => Ok(inv.encode()),
             r => serde_json::to_vec(r),
         }
     }
@@ -1559,11 +1552,12 @@ impl Inventory {
         v
     }
 
-    /// An answer in either format: binary of `INVENTORY_FORMAT` (another version is refused),
-    /// or JSON `ControlResp::Inventory`.
+    /// An answer in binary of `INVENTORY_FORMAT`; another version, or one in JSON, is refused.
     pub fn decode(b: &[u8]) -> Result<Inventory> {
         let Some(mut c) = b.strip_prefix(INVENTORY_MAGIC) else {
-            return Ok(serde_json::from_slice(b)?);
+            bail!(
+                "an inventory in JSON or of no format: this node reads format {INVENTORY_FORMAT}"
+            );
         };
         let v = c.first().copied();
         ensure!(
@@ -2149,12 +2143,13 @@ mod props {
         /// Why: repair fetches what a peer's inventory says it holds and this node lacks, and
         /// moves its place in the peer's log to the answer's `next`. An answer misread names
         /// other logs or sequences (a batch never fetched, or one fetched that is not there)
-        /// or skips LSNs. Either format reads back what was written (JSON from a peer of a
-        /// release before the binary one); cut short, with bytes after it, or of another
-        /// version it is refused; a damaged byte is refused or read as exactly the bytes it
-        /// now is (no byte read twice or skipped); any bytes never panic.
+        /// or skips LSNs. The binary format reads back what was written; one in JSON (of a
+        /// release before the binary one, which no release kept since sends) is refused,
+        /// saying so; cut short, with bytes after it, or of another version it is refused; a
+        /// damaged byte is refused or read as exactly the bytes it now is (no byte read twice
+        /// or skipped); any bytes never panic.
         #[test]
-        fn an_inventory_reads_back_in_either_format_and_damage_is_refused_or_read_as_it_is(
+        fn an_inventory_reads_back_in_binary_and_json_or_damage_is_refused(
             inv in inventory(),
             cut in any::<prop::sample::Index>(),
             at in any::<prop::sample::Index>(),
@@ -2164,7 +2159,8 @@ mod props {
             let b = inv.encode();
             prop_assert_eq!(&Inventory::decode(&b).unwrap(), &inv);
             let json = serde_json::to_vec(&ControlResp::Inventory(inv.clone())).unwrap();
-            prop_assert_eq!(&Inventory::decode(&json).unwrap(), &inv);
+            let e = Inventory::decode(&json).unwrap_err().to_string();
+            prop_assert!(e.contains("JSON") && e.contains("reads format 1"), "{}", e);
             prop_assert!(Inventory::decode(&b[..cut.index(b.len())]).is_err());
             prop_assert!(Inventory::decode(&[&b[..], &[0]].concat()).is_err());
             let mut v = b.clone();
@@ -2214,40 +2210,20 @@ mod props {
     }
 
     #[test]
-    fn an_inventory_is_answered_in_binary_only_to_an_asker_that_reads_it() {
-        // Why: a node of a release before the binary format sends no `format` and reads only
-        // JSON; answered in binary, its repair stops for the rollout. One that asks for binary
-        // gets it (the JSON costs more than all other control traffic at 50k streams), and an
-        // answer of another kind stays JSON whatever was asked.
-        let ask = |format| Control::Inventory {
-            from: 0,
-            max: 1,
-            incarnation: 0,
-            format,
-            asker: 0,
-        };
+    fn an_inventory_is_answered_in_binary_and_any_other_answer_in_json() {
+        // Why: the JSON costs more than all other control traffic at 50k streams, so an
+        // inventory goes in binary; an answer of another kind stays JSON.
         let inv = Inventory {
             incarnation: 1,
             next: 2,
             end: 3,
             logs: vec![],
         };
-        let answer = ControlResp::Inventory(inv.clone());
-        let old: Control =
-            serde_json::from_str(r#"{"op":"inventory","from":0,"max":1,"incarnation":0}"#).unwrap();
-        for (c, binary) in [
-            (ask(INVENTORY_FORMAT), true),
-            (ask(0), false),
-            (old, false),
-            (Control::Status, false),
-        ] {
-            assert_eq!(c.binary_answer(), binary, "{c:?}");
-            let body = answer.encode(binary).unwrap();
-            assert_eq!(body.starts_with(b"PCI"), binary);
-            assert_eq!(Inventory::decode(&body).unwrap(), inv);
-        }
+        let body = ControlResp::Inventory(inv.clone()).encode().unwrap();
+        assert!(body.starts_with(b"PCI\x01"));
+        assert_eq!(Inventory::decode(&body).unwrap(), inv);
         assert_eq!(
-            ControlResp::Committed.encode(true).unwrap(),
+            ControlResp::Committed.encode().unwrap(),
             br#"{"op":"committed"}"#
         );
     }
