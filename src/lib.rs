@@ -601,7 +601,10 @@ impl Client {
     }
 }
 
-/// Events of one writer log, appended in batches.
+/// Events of one writer log, appended in batches. A writer log is dense from sequence 0 within
+/// an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap until
+/// it fills (#417). A producer never leaves one: a batch whose outcome is unknown is sent again
+/// as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
 pub struct Producer {
     client: Client,
     log: LogId,

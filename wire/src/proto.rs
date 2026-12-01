@@ -784,8 +784,15 @@ pub fn peer_protocol(answer: &[u8]) -> u32 {
 
 /// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
 /// none empty.
-pub fn encode_replicate_many(origin: u32, batches: &[Bytes]) -> Bytes {
-    let n: usize = batches.iter().map(|b| 4 + b.len()).sum();
+/// From any batches it can walk twice: a slice of them, or the replicates waiting for a frame,
+/// which keep their own batch (no vector of cloned handles first: #431).
+pub fn encode_replicate_many<'a, I>(origin: u32, batches: I) -> Bytes
+where
+    I: IntoIterator<Item = &'a Bytes>,
+    I::IntoIter: Clone,
+{
+    let batches = batches.into_iter();
+    let n: usize = batches.clone().map(|b| 4 + b.len()).sum();
     let mut b = BytesMut::with_capacity(4 + n);
     b.put_u32_le(origin);
     for x in batches {
@@ -1947,6 +1954,28 @@ mod props {
         ) {
             let want = b.len().checked_sub(4).map_or(0, |at| u32::from_le_bytes(b[at..].try_into().unwrap()));
             prop_assert_eq!(batch_crc(&Bytes::from(b)), want);
+        }
+
+        /// Why: the origin encodes a frame straight from the replicates waiting for it (their
+        /// batch and where its ack goes), without a vector of cloned handles first (#431). The
+        /// peer reads the frame by its bytes, so they must be exactly those of the encoder before
+        /// the change, kept here as the reference, for any batches.
+        #[test]
+        fn a_frame_encoded_from_its_waiters_is_the_bytes_of_the_frame_of_their_batches(
+            origin in any::<u32>(),
+            batches in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..300), 1..12),
+        ) {
+            let batches: Vec<Bytes> = batches.into_iter().map(Bytes::from).collect();
+            let mut reference = BytesMut::new();
+            reference.put_u32_le(origin);
+            for x in &batches {
+                reference.put_u32_le(x.len() as u32);
+                reference.put_slice(x);
+            }
+            let waiters: Vec<(Bytes, usize)> = batches.iter().cloned().zip(0..).collect();
+            let encoded = encode_replicate_many(origin, waiters.iter().map(|(b, _)| b));
+            prop_assert_eq!(&encoded[..], &reference[..]);
+            prop_assert_eq!(&encode_replicate_many(origin, &batches)[..], &reference[..]);
         }
 
         /// Why: an origin sends `ReplicateMany` only to a peer whose hello answer says it knows

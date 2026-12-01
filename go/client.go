@@ -801,7 +801,10 @@ func fold(cursor Cursor, answers []ends) {
 	}
 }
 
-// Producer appends events of one writer log in batches.
+// Producer appends events of one writer log in batches. A writer log is dense from sequence 0
+// within an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap
+// until it fills (#417). A producer never leaves one: a batch whose outcome is unknown is sent
+// again as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
 type Producer struct {
 	cl      *Client
 	log     logID
