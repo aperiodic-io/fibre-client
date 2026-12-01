@@ -347,11 +347,18 @@ async fn ask_all(
         match mc.control(n, c).await {
             Ok(ControlResp::Copy {
                 log, held, refused, ..
-            }) => (n, Some((log, held, refused))),
-            _ => (n, None),
+            }) => Ok((n, Some((log, held, refused)))),
+            // the request itself refused (a door's, a token's: the gateway serves no owner),
+            // said as it is, not as a node that did not answer
+            Err(e) if format!("{e:#}").contains("forbidden") => Err(e),
+            _ => Ok((n, None)),
         }
     });
-    Ok((nodes, futures_lite(asks).await))
+    let answers = futures_lite(asks)
+        .await
+        .into_iter()
+        .collect::<Result<_>>()?;
+    Ok((nodes, answers))
 }
 
 /// Every future at once, their outputs in order. ponytail: the SDK has no futures crate; a
@@ -420,5 +427,86 @@ mod props {
         assert_eq!(runs(&copy(0, &[], 0), 5), vec![(5, 0)]);
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 4), (2, 6));
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 9), (5, u64::MAX));
+    }
+
+    /// A node over TCP that answers `Nodes` with one member and anything else as `answer`
+    /// says: its address.
+    async fn fake(answer: fn(u64) -> crate::proto::Frame) -> String {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                Control::Nodes { .. } => {
+                                    let here = Member {
+                                        id: 0,
+                                        domain: String::new(),
+                                        addr: String::new(),
+                                    };
+                                    let r = ControlResp::Nodes { nodes: vec![here] };
+                                    let body = serde_json::to_vec(&r).unwrap();
+                                    Frame::new(Kind::ControlResp, f.req_id, body.into())
+                                }
+                                _ => answer(f.req_id),
+                            },
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn error(id: u64, why: &'static str) -> crate::proto::Frame {
+        crate::proto::Frame::new(Kind::Error, id, Bytes::from_static(why.as_bytes()))
+    }
+
+    /// Why: a door that refuses an owner (the gateway: through it an owner would count one
+    /// node's promise as a majority's) must reach the agent as that refusal, not as nodes that
+    /// did not answer, which it would wait out and take over again.
+    #[tokio::test]
+    async fn a_refused_takeover_is_said_as_the_refusal() {
+        let door = fake(|id| error(id, "forbidden: an owned stream")).await;
+        let client = crate::Client::connect(&[door], "tok").unwrap();
+        let e = client.own("acme/s").await.err().expect("refused");
+        assert!(
+            format!("{e:#}").contains("forbidden: an owned stream"),
+            "{e:#}"
+        );
+    }
+
+    /// Why: only a refusal of the request ends a takeover at once: a node that fails to
+    /// answer otherwise is passed over, and a copy's answer is counted (here a newer owner's
+    /// fence, which the agent is told as `Refused::Fenced`).
+    #[tokio::test]
+    async fn a_node_that_fails_is_passed_over_and_a_copy_s_answer_counted() {
+        let down = fake(|id| error(id, "node shutting down")).await;
+        let fenced = fake(|id| {
+            let r = ControlResp::Copy {
+                fence: 9,
+                log: vec![],
+                held: 0,
+                refused: Some(Refused::Fenced(9)),
+            };
+            let body = serde_json::to_vec(&r).unwrap();
+            crate::proto::Frame::new(Kind::ControlResp, id, body.into())
+        })
+        .await;
+        let client = crate::Client::connect(&[down, fenced], "tok").unwrap();
+        let e = client.own("acme/s").await.err().expect("fenced");
+        let r = e.downcast_ref::<Refused>().copied();
+        assert!(matches!(r, Some(Refused::Fenced(9))), "{e:#}");
     }
 }
