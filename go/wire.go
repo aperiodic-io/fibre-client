@@ -160,6 +160,7 @@ func encodeBatch(log logID, firstSeq uint64, events []pending, compress bool) ([
 
 type batch struct {
 	log      logID
+	first    uint64
 	end      uint64 // one past the last sequence
 	events   []Event
 	blockOff int // PCZ2: where the lz4 block starts
@@ -218,7 +219,7 @@ func parseBatch(b []byte) (*batch, error) {
 		first+uint64(count) < first) {
 		return nil, errors.New("precog: bad batch header")
 	}
-	p.end = first + uint64(count)
+	p.first, p.end = first, first+uint64(count)
 	ev := func(i int, t uint64, payload []byte) {
 		p.events = append(p.events, Event{Stream: stream, Writer: writer, Epoch: p.log.Epoch,
 			Seq: first + uint64(i), EventTimeUs: t, Payload: payload})
@@ -318,6 +319,11 @@ type controlResp struct {
 	Ends   [][4]json.RawMessage `json:"ends"`
 	Newest [][2]json.RawMessage `json:"newest"`
 	Nodes  []member             `json:"nodes"`
+	// copy (an owned stream's, Control::Promise and Own): its runs, how far it holds them,
+	// and why it refused the owner
+	Log     [][2]uint64 `json:"log"`
+	Held    uint64      `json:"held"`
+	Refused *Refused    `json:"refused"`
 }
 
 // member is one of a stream's nodes (`Control::Nodes`): an empty addr is the node that answered.

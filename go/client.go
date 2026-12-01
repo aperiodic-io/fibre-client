@@ -10,6 +10,8 @@
 //     writer that started again; starts at a committed position, the beginning, the end or a
 //     time; commits.
 //   - Client.Latest: a compacted stream's newest value of every key.
+//   - Client.Own: an owned stream's owner, who numbers its events densely and fences the one it
+//     takes over from (owned.go, a port of the Rust SDK's owner).
 package precog
 
 import (
