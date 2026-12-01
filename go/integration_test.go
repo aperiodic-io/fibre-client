@@ -176,6 +176,35 @@ func TestAProducerGivenOneNodeIsAckedOnlyOnTwoCopies(t *testing.T) {
 	}
 }
 
+// A cursor reads a writer log only as far as it goes on without a gap (#417). A batch that failed
+// with its outcome unknown (every node down) left its log a gap no batch filled: the producer went
+// on, and what it sent after was acknowledged and read by no consumer. It sends the failed batch
+// again, as it was, before the next: both are read, in order.
+func TestAProducersBatchesAfterOneThatFailedAreRead(t *testing.T) {
+	c := startCluster(t)
+	cl := connect(t, c)
+	p := cl.Producer("raw.gap", "w")
+	p.Send(0, []byte("lost"), []byte("x"))
+	// (its outcome unknown at its deadline, 30 s: a context bounds only the wait)
+	if err := p.Sync(context.Background()); err == nil {
+		t.Fatal("no node is up")
+	}
+	for i := range 3 {
+		c.start(t, i, nil)
+	}
+	p.Send(1, []byte("after"), []byte("y"))
+	if err := p.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := cl.Consumer(context.Background(), "raw.gap", "reader", Beginning())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := payloads(drain(t, context.Background(), r, 4096)); len(got) != 2 {
+		t.Fatalf("want x then y: %v", got)
+	}
+}
+
 func connect(t *testing.T, c *cluster) *Client {
 	cl, err := Connect(c.addrs, c.token)
 	if err != nil {

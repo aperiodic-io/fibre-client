@@ -506,6 +506,9 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 	return 0, controlResp{}, fmt.Errorf("precog: no node answered: %w", err)
 }
 
+// ErrRefused is an append a node refused (a conflict, a rejection): none of the batch is stored.
+var ErrRefused = errors.New("precog: append refused")
+
 // append sends batch bytes, starting at `preferred` and failing over round-robin on transport
 // errors, timeouts or Unknown outcomes until appendDeadline. Retrying the same bytes is safe.
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
@@ -525,7 +528,7 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 		case f.body[0] <= 1: // Ok, Duplicate
 			return nil
 		case f.body[0] == 2 || f.body[0] == 4: // Conflict, Rejected
-			return fmt.Errorf("precog: append refused (status %d)", f.body[0])
+			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
 		default: // Unknown: fewer copies than asked; retry
 			last = fmt.Errorf("precog: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
@@ -813,13 +816,18 @@ type Producer struct {
 	inFlight []flight // oldest first
 	// the dedup ids of the batches in flight, and whether this producer sent any (Send with an id)
 	flying map[uint64]bool
+	// batches whose outcome is unknown (their deadline passed): sent again as they are, in
+	// order, before anything newer (#417: a cursor reads a writer log only as far as it goes on
+	// without a gap, so a log never skips a sequence of its own)
+	unsent []flight
 	dedups bool
 }
 
 // flight is a batch sent: its outcome, and the dedup ids it carried.
 type flight struct {
-	ack chan error
-	ids []uint64
+	ack   chan error
+	ids   []uint64
+	batch []byte
 }
 
 // SetCompression turns payload compression (one lz4 block per batch, the default) on or off.
@@ -850,6 +858,18 @@ func (p *Producer) InFlight() int { return len(p.inFlight) }
 // their acks (it waits for the oldest beyond that); Sync waits for all of them. An append
 // keeps retrying the same bytes for up to 30s whatever ctx does; ctx bounds only the wait.
 func (p *Producer) Flush(ctx context.Context) error {
+	// (what failed with its outcome unknown first, in order: its sequences are the log's)
+	if p.flying == nil {
+		p.flying = map[uint64]bool{}
+	}
+	for len(p.unsent) > 0 {
+		f := p.unsent[0]
+		p.unsent = p.unsent[1:]
+		for _, id := range f.ids {
+			p.flying[id] = true
+		}
+		p.put(ctx, f.ids, f.batch)
+	}
 	if len(p.events) == 0 {
 		return nil
 	}
@@ -896,13 +916,18 @@ func (p *Producer) Flush(ctx context.Context) error {
 		}
 		p.asked = true
 	}
-	ch := make(chan error, 1)
-	cl, node, copies := p.cl, p.home, p.copies
-	go func() { ch <- cl.append(context.Background(), node, b, copies) }()
-	p.inFlight = append(p.inFlight, flight{ch, ids})
+	p.put(ctx, ids, b)
 	p.nextSeq += uint64(len(p.events))
 	p.events, p.bytes = nil, 0
 	return nil
+}
+
+// put sends batch b, carrying dedup ids `ids`, as one more in flight.
+func (p *Producer) put(ctx context.Context, ids []uint64, b []byte) {
+	ch := make(chan error, 1)
+	cl, node, copies := p.cl, p.home, p.copies
+	go func() { ch <- cl.append(context.Background(), node, b, copies) }()
+	p.inFlight = append(p.inFlight, flight{ch, ids, b})
 }
 
 // Sync flushes and waits until every batch sent so far is acknowledged (durable on 2 nodes).
@@ -922,10 +947,23 @@ func (p *Producer) waitOldest(ctx context.Context) error {
 	select {
 	case err := <-p.inFlight[0].ack:
 		// (its ids are in flight no longer, whatever became of it)
-		for _, id := range p.inFlight[0].ids {
+		f := p.inFlight[0]
+		for _, id := range f.ids {
 			delete(p.flying, id)
 		}
 		p.inFlight = p.inFlight[1:]
+		switch {
+		case err == nil:
+		// refused: none of it is stored, and its log is left a gap no batch fills; the producer
+		// goes on in a new epoch of its writer from sequence 0 (#417)
+		case errors.Is(err, ErrRefused):
+			p.log.Epoch = max(uint64(time.Now().UnixNano()), p.log.Epoch+1)
+			p.nextSeq = 0
+		// unknown: sent again as it is at the next Flush (it may be stored: the same bytes are a
+		// duplicate, never a second copy)
+		default:
+			p.unsent = append(p.unsent, f)
+		}
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

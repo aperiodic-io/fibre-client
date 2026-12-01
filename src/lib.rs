@@ -234,6 +234,7 @@ impl Client {
             tries: Arc::new([]),
             moved: Default::default(),
             in_flight: tokio::task::JoinSet::new(),
+            unsent: vec![],
             flying: Default::default(),
             dedups: false,
             compress: true,
@@ -615,8 +616,12 @@ pub struct Producer {
     moved: Arc<std::sync::atomic::AtomicBool>,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
-    in_flight: tokio::task::JoinSet<(Vec<u64>, Result<()>)>,
+    in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, Result<()>)>,
     flying: std::collections::HashSet<u64>,
+    /// Batches whose outcome is unknown (their deadline passed), with their dedup ids: sent
+    /// again as they are, in order, before anything newer (#417: a cursor reads a writer log
+    /// only as far as it goes on without a gap, so a log never skips a sequence of its own).
+    unsent: Vec<(Vec<u64>, Bytes)>,
     dedups: bool,
     compress: bool,
     chunked: bool,
@@ -815,17 +820,27 @@ impl Producer {
 
     /// An append's outcome, with the dedup ids its batch carried: they are in flight no
     /// longer, whatever became of it. An extents producer whose append failed sends nothing
-    /// more.
-    fn acked(&mut self, (ids, r): (Vec<u64>, Result<()>)) -> Result<()> {
+    /// more. Another's batch whose outcome is unknown is sent again, as it is, at the next
+    /// `flush`; one refused (none of it stored) leaves its log a gap no batch fills, so the
+    /// producer goes on in a new epoch of its writer from sequence 0 (#417).
+    // ponytail: batches of the old epoch in flight when one is refused stay past its gap; a
+    // refusal of an SDK batch is the stream's (a token, a class), and refuses those too
+    fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, Result<()>)) -> Result<()> {
         for id in &ids {
             self.flying.remove(id);
         }
-        if r.is_err() && self.extents.is_some() {
-            self.failed = r.as_ref().err().map(|e| format!("{e:#}"));
+        let Err(e) = r else { return Ok(()) };
+        if self.extents.is_some() {
+            self.failed = Some(format!("{e:#}"));
             self.events.clear();
             self.bytes = 0;
+        } else if e.downcast_ref::<mesh::Refused>().is_some() {
+            self.log.epoch = crate::clock::epoch_nanos().max(self.log.epoch + 1);
+            self.next_seq = 0;
+        } else {
+            self.unsent.push((ids, b));
         }
-        r
+        Err(e)
     }
 
     pub fn is_full(&self) -> bool {
@@ -849,6 +864,13 @@ impl Producer {
                 log.stream,
                 log.writer
             );
+        }
+        // (what failed with its outcome unknown first, in order: its sequences are the log's)
+        self.unsent
+            .sort_by_key(|(_, b)| Batch::parse(b.clone()).map_or(0, |b| b.id.first_seq));
+        for (ids, b) in std::mem::take(&mut self.unsent) {
+            self.flying.extend(&ids);
+            self.put_batch(ids, b).await;
         }
         while !self.events.is_empty() {
             let mut n = self.events.len();
@@ -888,39 +910,44 @@ impl Producer {
             } else {
                 Batch::encode_keyed(&self.log, self.next_seq, &evs)?
             };
-            let mc = self.client.mc.clone();
-            let again = self.moved.swap(false, std::sync::atomic::Ordering::AcqRel);
-            let to = match self.home.filter(|_| !again) {
-                Some(to) => to,
-                None => {
-                    let hashed = self.client.preferred(&self.log.stream);
-                    let its = mc.nodes_of(&self.log.stream, hashed).await;
-                    let its_nodes = its.as_deref().unwrap_or_default();
-                    self.tries = tries(its_nodes, hashed, mc.node_count());
-                    // (two of the stream's nodes, as `end` reads them: not the one of a
-                    // cluster of one, for a client given one node of many)
-                    if !its_nodes.is_empty() {
-                        self.copies = its_nodes.len().min(2) as u8;
-                    }
-                    home(its, hashed)
-                }
-            };
-            self.home = Some(to);
-            let copies = self.copies;
-            let (gone, order) = (self.moved.clone(), self.tries.clone());
-            self.in_flight.spawn(async move {
-                let r = mc.append_to(&order, &b, copies).await.map(|r| {
-                    if moved(to, r.node, r.ack.nodes) {
-                        gone.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                });
-                (ids, r)
-            });
+            self.put_batch(ids, b).await;
             self.next_seq += n as u64;
             self.events.drain(..n);
         }
         self.bytes = 0;
         Ok(())
+    }
+
+    /// Sends batch `b`, carrying dedup ids `ids`, to its stream's nodes, as one more in flight.
+    async fn put_batch(&mut self, ids: Vec<u64>, b: Bytes) {
+        let mc = self.client.mc.clone();
+        let again = self.moved.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let to = match self.home.filter(|_| !again) {
+            Some(to) => to,
+            None => {
+                let hashed = self.client.preferred(&self.log.stream);
+                let its = mc.nodes_of(&self.log.stream, hashed).await;
+                let its_nodes = its.as_deref().unwrap_or_default();
+                self.tries = tries(its_nodes, hashed, mc.node_count());
+                // (two of the stream's nodes, as `end` reads them: not the one of a
+                // cluster of one, for a client given one node of many)
+                if !its_nodes.is_empty() {
+                    self.copies = its_nodes.len().min(2) as u8;
+                }
+                home(its, hashed)
+            }
+        };
+        self.home = Some(to);
+        let copies = self.copies;
+        let (gone, order) = (self.moved.clone(), self.tries.clone());
+        self.in_flight.spawn(async move {
+            let r = mc.append_to(&order, &b, copies).await.map(|r| {
+                if moved(to, r.node, r.ack.nodes) {
+                    gone.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+            (ids, b, r)
+        });
     }
 }
 
@@ -1490,10 +1517,69 @@ mod props {
             .unwrap()
             .producer("s", "w");
         p.flying.extend([1, 2, 3]);
-        assert!(p.acked((vec![2], Err(anyhow::anyhow!("down")))).is_err());
+        let down = Err(anyhow::anyhow!("down"));
+        assert!(p.acked((vec![2], Bytes::new(), down)).is_err());
         assert_eq!(p.flying, [1, 3].into());
-        assert!(p.acked((vec![1], Ok(()))).is_ok());
+        assert!(p.acked((vec![1], Bytes::new(), Ok(()))).is_ok());
         assert_eq!(p.flying, [3].into());
+    }
+
+    /// Why (#417): a cursor reads a writer log only as far as it goes on without a gap. A batch
+    /// whose outcome is unknown is sent again as it was, before anything newer (it may be
+    /// stored: the same bytes are a duplicate, never a second copy); one refused is stored
+    /// nowhere, and the producer goes on in a new epoch of its writer from sequence 0, so no
+    /// batch it sends after lies past a gap. An extents producer still stops at a failure.
+    #[tokio::test]
+    async fn a_failed_batch_is_sent_again_or_its_log_left_for_a_new_epoch() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let mut p = client.producer("s", "w");
+        (p.next_seq, p.log.epoch) = (5, 7);
+        let b = Bytes::from_static(b"batch");
+        let unknown = Err(anyhow::anyhow!("outcome unknown"));
+        assert!(p.acked((vec![9], b.clone(), unknown)).is_err());
+        assert_eq!(p.unsent, [(vec![9], b)]);
+        assert_eq!(
+            (p.next_seq, p.log.epoch),
+            (5, 7),
+            "the same log, the same bytes again"
+        );
+        // (the next flush sends it again first, its ids in flight once more)
+        p.flush().await.unwrap();
+        assert!(p.unsent.is_empty() && p.in_flight() == 1 && p.flying.contains(&9));
+        let ack = proto::Ack {
+            status: proto::AckStatus::Rejected,
+            copies: 0,
+            nodes: 0,
+            crc: 0,
+        };
+        let refused = Err(mesh::Refused(ack).into());
+        assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
+        assert!(
+            p.next_seq == 0 && p.log.epoch > 7,
+            "{:?} at {}",
+            p.log,
+            p.next_seq
+        );
+        assert!(p.failed.is_none());
+        // (an epoch ahead of this clock, a writer's from another machine: one past it still)
+        p.log.epoch = u64::MAX / 2;
+        let ack = proto::Ack {
+            status: proto::AckStatus::Conflict,
+            copies: 0,
+            nodes: 0,
+            crc: 0,
+        };
+        let refused = Err(mesh::Refused(ack).into());
+        assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
+        assert_eq!(p.log.epoch, u64::MAX / 2 + 1);
+        let mut x = client.producer("s", "x");
+        x.set_extents(Some(Default::default()));
+        let down = Err(anyhow::anyhow!("down"));
+        assert!(x.acked((vec![], Bytes::new(), down)).is_err());
+        assert!(
+            x.failed.is_some() && x.unsent.is_empty(),
+            "an extents producer stops"
+        );
     }
 
     /// Why: a producer whose nodes do not say where its stream is (here, none answers)
@@ -1573,6 +1659,82 @@ mod props {
         assert!(
             !got.is_empty() && got.iter().all(|e| (before..=after).contains(e)),
             "{got:?} not in {before}..={after}"
+        );
+    }
+
+    /// Why: a producer sends to its stream's first node until an ack says another node took
+    /// the batch (it is down, or the stream moved off it): it keeps that node while the acks
+    /// name it, and asks again where the stream is once one does not.
+    #[tokio::test]
+    async fn a_producer_keeps_its_node_until_an_ack_says_the_stream_is_elsewhere() {
+        use crate::proto::{Ack, AckStatus, Frame, Member};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        // (the nodes each ack says hold the batch: node 0, this one, at first)
+        let (holders, asked) = (Arc::new(AtomicU32::new(1)), Arc::new(AtomicU32::new(0)));
+        let (h, a) = (holders.clone(), asked.clone());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (h, a) = (h.clone(), a.clone());
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            Kind::Control => {
+                                a.fetch_add(1, Ordering::SeqCst);
+                                let m = Member {
+                                    id: 0,
+                                    domain: String::new(),
+                                    addr: String::new(),
+                                };
+                                let r = ControlResp::Nodes { nodes: vec![m] };
+                                let body = serde_json::to_vec(&r).unwrap();
+                                Frame::new(Kind::ControlResp, f.req_id, body.into())
+                            }
+                            _ => {
+                                let (_, batch) = proto::decode_append(f.body).unwrap();
+                                let ack = Ack {
+                                    status: AckStatus::Ok,
+                                    copies: 1,
+                                    nodes: h.load(Ordering::SeqCst),
+                                    crc: proto::batch_crc(&batch),
+                                };
+                                Frame::new(Kind::Ack, f.req_id, ack.encode())
+                            }
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut c = Client::connect(&[addr.as_str()], "tok").unwrap();
+        c.set_append_window(0).unwrap();
+        let mut p = c.producer("s", "w");
+        for i in 0..3 {
+            p.send(i, b"", b"x");
+            p.sync().await.unwrap();
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "asked once while the acks name it"
+        );
+        holders.store(2, Ordering::SeqCst);
+        for i in 3..5 {
+            p.send(i, b"", b"x");
+            p.sync().await.unwrap();
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "asked again once one did not"
         );
     }
 

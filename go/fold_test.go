@@ -176,7 +176,7 @@ func TestABatchThatRepeatsADedupIdInFlightWaitsForIt(t *testing.T) {
 	p := cl.Producer("s", "w")
 	first := make(chan error, 1)
 	id := DedupKey([]byte("a"))
-	p.inFlight = []flight{{first, []uint64{leU64(id)}}}
+	p.inFlight = []flight{{first, []uint64{leU64(id)}, nil}}
 	p.flying = map[uint64]bool{leU64(id): true}
 	p.dedups = true
 
