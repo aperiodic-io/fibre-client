@@ -144,6 +144,38 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	}
 }
 
+// A producer given one node of a cluster is acknowledged only on two of the stream's nodes, as
+// one given them all is: it asks the stream's nodes how many keep it. It asked for one copy, as
+// for a cluster of one, and took a batch on that node alone as acknowledged.
+func TestAProducerGivenOneNodeIsAckedOnlyOnTwoCopies(t *testing.T) {
+	c := startCluster(t)
+	for i := range 3 {
+		c.start(t, i, nil)
+	}
+	all := connect(t, c)
+	its, _, err := all.nodesOf(context.Background(), "raw.one", all.preferred("raw.one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := Connect([]string{c.addrs[its[0]]}, c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	for i := range 3 {
+		if i != its[0] {
+			c.kill(i)
+		}
+	}
+	p := cl.Producer("raw.one", "w")
+	p.Send(0, []byte("e0"), []byte("e0"))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.Sync(ctx); err == nil {
+		t.Fatal("a batch on one node was acknowledged")
+	}
+}
+
 func connect(t *testing.T, c *cluster) *Client {
 	cl, err := Connect(c.addrs, c.token)
 	if err != nil {

@@ -488,9 +488,21 @@ impl MeshClient {
     /// node that answered `Unknown`, or one that was sent the batch and did not answer, a
     /// rejection is an outcome unknown (rule `unknown_after_silence`).
     pub async fn append(&self, preferred: usize, batch: &Bytes, copies: u8) -> Result<Receipt> {
+        let n = self.node_count();
+        let order: Vec<usize> = (0..n).map(|i| turn(preferred, i, n)).collect();
+        self.append_to(&order, batch, copies).await
+    }
+
+    /// `append`, hedged among `nodes` in turn (a stream's nodes, as `nodes_of` gives them: a
+    /// twin at a node that does not hold the stream is passed on to the slow ones it was sent
+    /// for), and failed over to the client's other nodes once none of `nodes` is in flight.
+    pub async fn append_to(&self, nodes: &[usize], batch: &Bytes, copies: u8) -> Result<Receipt> {
+        let n = self.node_count();
+        let rest = (0..n).filter(|i| !nodes.contains(i));
+        let order: Vec<usize> = nodes.iter().copied().chain(rest).collect();
         let body = encode_append(copies, batch);
         let start = crate::clock::now();
-        let mut node = preferred % self.node_count();
+        let mut next = 0;
         let mut attempts = 0;
         let mut last_err = String::new();
         let mut unknown = false;
@@ -502,11 +514,14 @@ impl MeshClient {
             let now = crate::clock::now();
             if refused.is_none() && (flying.is_empty() || hedge.is_some_and(|t| now >= t)) {
                 hedge = None;
-                // the next node not passed over and not sent it yet
-                let n = self.node_count();
-                for _ in 0..n {
-                    let i = node;
-                    node = (node + 1) % n;
+                // the next node not passed over and not sent it yet: a hedge's of `nodes`
+                let pool = match flying.is_empty() {
+                    true => &order[..],
+                    false => &order[..nodes.len()],
+                };
+                for _ in 0..pool.len() {
+                    let i = pool[next % pool.len()];
+                    next += 1;
                     if busy.contains(&i) {
                         continue;
                     }
@@ -1297,9 +1312,11 @@ mod props {
     /// turn from the first, say: the first that answers acks it or refuses it, a refusal after
     /// a node that never answered is an outcome unknown (that node may store the batch yet),
     /// and no node answering is an outcome unknown. An ack behind nodes that do not answer
-    /// costs `hedge_after` per such node, not a timeout each. (Each node that answers does so
-    /// well within `hedge_after`: a slower one is hedged, and the next one's answer may come
-    /// first.)
+    /// comes by hedges, not a timeout each: there, a node that does not answer is given an
+    /// hour, so only a hedge reaches the node that acks (a wall-clock bound failed on a CI
+    /// runner that stalled past the timeout, #423's test (1)). (Each node that answers does
+    /// so well within `hedge_after`: a slower one is hedged, and the next one's answer may
+    /// come first.)
     #[test]
     fn a_hedged_append_settles_as_the_nodes_tried_in_turn_say() {
         use Answer::*;
@@ -1314,6 +1331,11 @@ mod props {
                 }
             }
             let run = cases.into_iter().map(|(how, start)| async move {
+                // the reference: the nodes in turn from `start`
+                let order: Vec<usize> = (0..3).map(|i| turn(start, i, 3)).collect();
+                let first = order.iter().position(|&i| !matches!(how[i], Silent));
+                let acks = first.is_some_and(|p| matches!(how[order[p]], Acks));
+                let t = if acks { Duration::from_secs(3600) } else { t };
                 let mut nodes = vec![];
                 for h in how {
                     nodes.push(answering(h, Duration::ZERO).await);
@@ -1327,16 +1349,11 @@ mod props {
                 let begun = crate::clock::now();
                 let r = client.append(start, &batch(0, 0, 1).bytes, 1).await;
                 let took = crate::clock::now() - begun;
-                // the reference: the nodes in turn from `start`
-                let order: Vec<usize> = (0..3).map(|i| turn(start, i, 3)).collect();
-                let first = order.iter().position(|&i| !matches!(how[i], Silent));
                 let case = format!("{how:?} from {start}: {r:?} in {took:?}");
                 match first.map(|p| (p, how[order[p]])) {
                     Some((p, Acks)) => {
                         let r = r.as_ref().map(|r| (r.node, r.attempts)).ok();
                         assert_eq!(r, Some((order[p], p as u32 + 1)), "{case}");
-                        let bound = hedge * (p as u32 + 1) + Duration::from_millis(800);
-                        assert!(took < bound, "{case}");
                     }
                     Some((0, _)) => {
                         let e = r.expect_err(&case);
@@ -1412,6 +1429,51 @@ mod props {
             assert_eq!(client.append(0, &b, 1).await.unwrap().node, 1);
             let took = crate::clock::now() - start;
             assert!(took < 4 * floor, "hedged after {took:?}");
+        });
+    }
+
+    /// Why: an append's twin goes to the next of the nodes it is told to try, the stream's
+    /// nodes first: sent to the client's next node round-robin, it reached a node that does
+    /// not hold the stream, which passed it on (rust-client, `props_nodes`: 3 to 12 requests
+    /// passed on under load).
+    #[test]
+    fn a_hedge_goes_to_the_next_node_it_is_told_to_try() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let nodes = vec![
+                answering(Answer::Acks, Duration::from_secs(10)).await,
+                answering(Answer::Acks, Duration::ZERO).await,
+                answering(Answer::Acks, Duration::ZERO).await,
+            ];
+            let mut client = MeshClient::new(nodes, String::new()).unwrap();
+            Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_millis(10);
+            let b = batch(0, 0, 1).bytes;
+            assert_eq!(client.append_to(&[0, 2, 1], &b, 1).await.unwrap().node, 2);
+        });
+    }
+
+    /// Why: a twin at a node that does not hold the stream is passed on to the stream's
+    /// nodes, the slow ones it was sent for: an append is hedged among the nodes it is told
+    /// to try (rust-client, `props_nodes`: under load a hedge ran on through all five nodes),
+    /// and goes to the client's others only once none of those is left to answer.
+    #[test]
+    fn a_slow_stream_s_node_is_not_hedged_to_another_but_one_down_is_failed_over() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let down = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let down: Addr = format!("tcp://{}", down.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let nodes = vec![
+                answering(Answer::Acks, Duration::from_millis(200)).await,
+                answering(Answer::Acks, Duration::ZERO).await,
+                down,
+            ];
+            let mut client = MeshClient::new(nodes, String::new()).unwrap();
+            Arc::get_mut(&mut client).unwrap().hedge_after = Duration::from_millis(10);
+            let b = batch(0, 0, 1).bytes;
+            assert_eq!(client.append_to(&[0], &b, 1).await.unwrap().node, 0);
+            assert_eq!(client.append_to(&[2], &b, 1).await.unwrap().node, 1);
         });
     }
 

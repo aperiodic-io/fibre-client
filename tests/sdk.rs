@@ -600,6 +600,22 @@ mod props_nodes {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_given_one_node_of_a_cluster_is_acked_only_on_two_copies() {
+        // Why: an acked batch is on two of its stream's nodes (`Client::end` reads the ends of
+        // n - 2 + 1 of them). A client given one node of a cluster asked for one copy, as
+        // for a cluster of one, and took a batch on that node alone as acked: here its other
+        // two nodes are down, and the append is not acked.
+        let c = cluster_of(3, &[0]).await;
+        let mut client = Client::connect(&c.nodes[..1], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_secs(2))
+            .unwrap();
+        let mut p = client.producer("one-node", "w");
+        p.send(0, b"id0", b"x");
+        assert!(p.sync().await.is_err(), "acked on one copy");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_producer_whose_stream_s_first_node_is_down_writes_on_and_a_reader_reads_it() {
         // Why: the stream's first node is where its producers send; while it is down they
         // must fail over as before, and a reader must read what they wrote from the others.

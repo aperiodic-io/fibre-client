@@ -84,6 +84,16 @@ fn home(its: Result<Vec<(usize, u32)>>, hashed: usize) -> (usize, u32) {
     (its.ok().and_then(|its| its.first().copied())).unwrap_or((hashed, u32::MAX))
 }
 
+/// The nodes an append is hedged among (`MeshClient::append_to`): the stream's, in their
+/// order, or every node from `hashed` on if the cluster does not say. A twin at a node that
+/// does not hold the stream is passed on to the slow ones it was sent for.
+fn tries(its: &[(usize, u32)], hashed: usize, n: usize) -> Arc<[usize]> {
+    match its.is_empty() {
+        true => (0..n).map(|i| (hashed + i) % n).collect(),
+        false => its.iter().map(|m| m.0).collect(),
+    }
+}
+
 /// An append sent to `home` was taken by another node: `home` is down, or no longer one of
 /// the stream's nodes (the ack names the nodes that hold the batch, and the node that took
 /// it is always one). The producer asks again where the stream is.
@@ -221,6 +231,7 @@ impl Client {
             bytes: 0,
             copies: self.mc.node_count().min(2) as u8,
             home: None,
+            tries: Arc::new([]),
             moved: Default::default(),
             in_flight: tokio::task::JoinSet::new(),
             flying: Default::default(),
@@ -597,8 +608,10 @@ pub struct Producer {
     events: Vec<(u64, Vec<u8>, Vec<u8>)>,
     bytes: usize,
     copies: u8,
-    /// The node it sends to (`home`), once asked for; `moved`: ask again.
+    /// The node it sends to (`home`), once asked for, and the nodes it tries in turn
+    /// (`tries`); `moved`: ask again.
     home: Option<(usize, u32)>,
+    tries: Arc<[usize]>,
     moved: Arc<std::sync::atomic::AtomicBool>,
     /// Each batch in flight answers with the dedup ids it carried: `flying`, the ids of all of
     /// them, and `dedups`, whether this producer has sent any (`send` with an id).
@@ -875,19 +888,28 @@ impl Producer {
             } else {
                 Batch::encode_keyed(&self.log, self.next_seq, &evs)?
             };
-            let (mc, copies) = (self.client.mc.clone(), self.copies);
+            let mc = self.client.mc.clone();
             let again = self.moved.swap(false, std::sync::atomic::Ordering::AcqRel);
             let to = match self.home.filter(|_| !again) {
                 Some(to) => to,
                 None => {
                     let hashed = self.client.preferred(&self.log.stream);
-                    home(mc.nodes_of(&self.log.stream, hashed).await, hashed)
+                    let its = mc.nodes_of(&self.log.stream, hashed).await;
+                    let its_nodes = its.as_deref().unwrap_or_default();
+                    self.tries = tries(its_nodes, hashed, mc.node_count());
+                    // (two of the stream's nodes, as `end` reads them: not the one of a
+                    // cluster of one, for a client given one node of many)
+                    if !its_nodes.is_empty() {
+                        self.copies = its_nodes.len().min(2) as u8;
+                    }
+                    home(its, hashed)
                 }
             };
             self.home = Some(to);
-            let gone = self.moved.clone();
+            let copies = self.copies;
+            let (gone, order) = (self.moved.clone(), self.tries.clone());
             self.in_flight.spawn(async move {
-                let r = mc.append(to.0, &b, copies).await.map(|r| {
+                let r = mc.append_to(&order, &b, copies).await.map(|r| {
                     if moved(to, r.node, r.ack.nodes) {
                         gone.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -1474,6 +1496,25 @@ mod props {
         assert_eq!(p.flying, [3].into());
     }
 
+    /// Why: a producer whose nodes do not say where its stream is (here, none answers)
+    /// tries every node, from the hashed one (`tries`), and fails with the outcome unknown
+    /// at its deadline, not passing over the nodes it was given.
+    #[tokio::test]
+    async fn a_producer_no_node_answers_tries_every_node_and_fails_unknown() {
+        let mut client =
+            Client::connect(&["tcp://127.0.0.1:1", "tcp://127.0.0.1:2"], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_millis(200))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.send(0, b"id", b"x");
+        let e = format!("{:#}", p.sync().await.unwrap_err());
+        assert!(
+            e.contains("outcome unknown") && !e.contains("after 1 attempts"),
+            "{e}"
+        );
+    }
+
     /// Why: a takeover's epoch (`Client::own`) is the clock's when it is asked for, as a
     /// producer's is: an owner taken over later is above every one before it, and nodes fence
     /// the older off. A takeover that promised an older or a zero epoch would be refused by
@@ -1532,6 +1573,65 @@ mod props {
         assert!(
             !got.is_empty() && got.iter().all(|e| (before..=after).contains(e)),
             "{got:?} not in {before}..={after}"
+        );
+    }
+
+    /// Why: an acked batch is on two of its stream's nodes (`Client::end` reads n - 2 + 1 of
+    /// them). A producer of a client given one node of many asked for one copy, as for a
+    /// cluster of one: it asks for as many as the stream's nodes say, two at most.
+    #[tokio::test]
+    async fn a_producer_given_one_node_asks_two_copies_of_a_stream_on_two() {
+        use crate::proto::{Frame, Member};
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", l.local_addr().unwrap());
+        let asked = Arc::new(parking_lot::Mutex::new(vec![]));
+        let a = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Ok(Some(f)) = crate::rpc::read_frame(&mut c, &mut buf).await {
+                        let out = match f.kind {
+                            Kind::Hello => Frame::new(Kind::Hello, f.req_id, Bytes::new()),
+                            // (the copies asked are read; the append is never answered)
+                            Kind::Append => {
+                                a.lock()
+                                    .push(crate::proto::decode_append(f.body).unwrap().0);
+                                continue;
+                            }
+                            _ => {
+                                let member = |id, addr: &str| Member {
+                                    id,
+                                    domain: String::new(),
+                                    addr: addr.into(),
+                                };
+                                let nodes = vec![member(0, ""), member(1, "tcp://127.0.0.1:1")];
+                                let body = serde_json::to_vec(&ControlResp::Nodes { nodes });
+                                Frame::new(Kind::ControlResp, f.req_id, body.unwrap().into())
+                            }
+                        };
+                        let mut b = bytes::BytesMut::new();
+                        out.encode_into(&mut b);
+                        if c.write_all(&b).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut client = Client::connect(&[addr.as_str()], "tok").unwrap();
+        client
+            .set_append_deadline(std::time::Duration::from_millis(300))
+            .unwrap();
+        let mut p = client.producer("s", "w");
+        p.send(0, b"id", b"x");
+        assert!(p.sync().await.is_err());
+        let asked = asked.lock().clone();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|&c| c == 2),
+            "{asked:?}"
         );
     }
 
@@ -2035,6 +2135,22 @@ mod props {
             let elsewhere = answered != to.0;
             let not_a_holder = to.1 < 32 && holders >> to.1 & 1 == 0;
             prop_assert_eq!(moved(to, answered, holders), elsewhere || not_a_holder);
+        }
+
+        /// Why: an append and its twins go to the stream's nodes, in their order: a twin
+        /// at a node that does not hold the stream is passed on. Nodes that do not say where
+        /// a stream is are all tried, from the hashed one, as before.
+        #[test]
+        fn an_append_is_hedged_among_the_stream_s_nodes_or_all_if_none_say(
+            its in prop::collection::btree_set(0usize..8, 0..4), n in 1usize..8, hashed in 0usize..8,
+        ) {
+            let its: Vec<(usize, u32)> = its.into_iter().filter(|&i| i < n).map(|i| (i, i as u32)).collect();
+            let order = tries(&its, hashed % n, n);
+            let want: Vec<usize> = match its.is_empty() {
+                true => (0..n).map(|i| (hashed % n + i) % n).collect(),
+                false => its.iter().map(|m| m.0).collect(),
+            };
+            prop_assert_eq!(order.to_vec(), want);
         }
 
         /// Why: a reader is caught up only when none of the stream's nodes has more, so it

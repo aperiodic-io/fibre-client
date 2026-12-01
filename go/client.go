@@ -612,14 +612,15 @@ func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
-// has them: their indexes here. A node this client was not given is left out.
-func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int, error) {
+// has them: their indexes here, and how many there are. A node this client was not given is
+// left out of the indexes, not of the count.
+func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int, int, error) {
 	asked, r, err := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if r.Op != "nodes" {
-		return nil, fmt.Errorf("precog: unexpected %s response", r.Op)
+		return nil, 0, fmt.Errorf("precog: unexpected %s response", r.Op)
 	}
 	var its []int
 	for _, m := range r.Nodes {
@@ -634,9 +635,9 @@ func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int,
 		}
 	}
 	if len(its) == 0 {
-		return nil, fmt.Errorf("precog: no node of stream %q is one this client has", stream)
+		return nil, 0, fmt.Errorf("precog: no node of stream %q is one this client has", stream)
 	}
-	return its, nil
+	return its, len(r.Nodes), nil
 }
 
 // readers is the nodes a consumer reads from, the one it last read from first: the stream's
@@ -661,7 +662,7 @@ func readers(its []int, err error, n, last int) []int {
 // ends is what a fold of a cursor of `stream` goes by (Control::Ends): the answer of each of
 // the stream's nodes. An error if one does not answer, or is of a version before it.
 func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
-	its, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
+	its, _, err := cl.nodesOf(ctx, stream, cl.preferred(stream))
 	if err != nil {
 		return nil, err
 	}
@@ -799,12 +800,15 @@ func fold(cursor Cursor, answers []ends) {
 
 // Producer appends events of one writer log in batches.
 type Producer struct {
-	cl       *Client
-	log      logID
-	nextSeq  uint64
-	events   []pending
-	bytes    int
-	copies   byte
+	cl      *Client
+	log     logID
+	nextSeq uint64
+	events  []pending
+	bytes   int
+	copies  byte
+	// the stream's first node, once asked (`home`)
+	home     int
+	asked    bool
 	compress bool
 	inFlight []flight // oldest first
 	// the dedup ids of the batches in flight, and whether this producer sent any (Send with an id)
@@ -882,8 +886,18 @@ func (p *Producer) Flush(ctx context.Context) error {
 	for _, id := range ids {
 		p.flying[id] = true
 	}
+	// once: the stream's first node, and as many copies as its nodes say, two at most (not the
+	// one of a cluster of one, for a client given one node of many; nor more than a stream on
+	// one node takes)
+	if !p.asked {
+		p.home = p.cl.preferred(p.log.Stream)
+		if its, n, err := p.cl.nodesOf(ctx, p.log.Stream, p.home); err == nil {
+			p.home, p.copies = its[0], byte(min(n, 2))
+		}
+		p.asked = true
+	}
 	ch := make(chan error, 1)
-	cl, node, copies := p.cl, p.cl.preferred(p.log.Stream), p.copies
+	cl, node, copies := p.cl, p.home, p.copies
 	go func() { ch <- cl.append(context.Background(), node, b, copies) }()
 	p.inFlight = append(p.inFlight, flight{ch, ids})
 	p.nextSeq += uint64(len(p.events))
@@ -968,7 +982,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	}
 	nodes := c.nodes
 	if nodes == nil || !time.Now().Before(c.nodesUntil) {
-		its, err := c.cl.nodesOf(ctx, c.stream, c.node)
+		its, _, err := c.cl.nodesOf(ctx, c.stream, c.node)
 		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
 	}
 	// a node with nothing past the cursor may be behind (an acked batch is on 2 of 3): caught
