@@ -37,6 +37,27 @@ test('a session appended is read back whole, page after page', async (t) => {
 // Why: an epoch is nanoseconds since 1970, past 2^53: as a number it is rounded, and names
 // another writer log than the one the event is in. It comes back exact, as a bigint, from
 // every answer that holds one.
+// Why: a gateway that restarts closes every connection a client holds in its pool, and each
+// request sent on one fails at once ("other side closed"), however many the client holds (seen
+// in CI: six in a row, past the retries, after a restart). A request that is safe to send again
+// is sent on another connection without spending a try; one that is not (an append) is not
+// sent again, as before.
+test('a request on connections the service closed goes on another, past the retries', async (t) => {
+  const [s, real] = await door(t);
+  const closed = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+  let left = 8;
+  const fetch = (url, init) => (left-- > 0 ? Promise.reject(closed()) : globalThis.fetch(url, init));
+  await real.append('acme/s', 'x');
+  const c = new Precog({ url: s.url, key: 'good', fetch, backoffMs: 1, retries: 2 });
+  assert.equal((await c.read('acme/s')).events.length, 1);
+  left = 1;
+  await assert.rejects(c.append('acme/s', 'y'), (e) => e instanceof TypeError && e.cause.code === 'UND_ERR_SOCKET');
+  // (and not for ever: a service that closes every connection is said so)
+  left = 1000;
+  await assert.rejects(c.read('acme/s'), (e) => e instanceof TypeError);
+  assert.ok(left > 900, `${1000 - left} connections tried`);
+});
+
 test('an epoch comes back exact from an append, a read, a tail and a delete', async (t) => {
   const [, c] = await door(t);
   assert.equal((await c.append('acme/s', 'x')).epoch, EPOCH);

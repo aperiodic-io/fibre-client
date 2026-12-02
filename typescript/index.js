@@ -53,6 +53,9 @@ function refusal(status, said) {
   return e;
 }
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** The connections a request goes on, past its retries, that the service closed in the pool
+ *  (Node's `fetch` keeps a few per host: more than that is a service closing every one). */
+const CLOSED = 32;
 
 /** A stream's name as it goes into a path: `/` stays (a name is a path under its prefix).
  *  A `.` or `..` segment is refused: a URL resolves those before the request is sent, however
@@ -207,7 +210,7 @@ export class Precog {
   /** One request, sent again while `again(status)` says its answer allows it (status 0: no
    *  answer at all). The answer's JSON, or the error its status is. */
   async #ask(method, at, body, again, headers = this.#headers) {
-    for (let tries = 0; ; tries++) {
+    for (let tries = 0, closed = 0; ; tries++) {
       let status = 0;
       let said;
       try {
@@ -218,6 +221,13 @@ export class Precog {
         if (res.ok) return parse(await res.text().finally(() => (status = 0)));
         said = await res.text().then(parse).catch(() => ({}));
       } catch (e) {
+        // a connection the service closed as it sat in the pool (a gateway that restarted
+        // closes them all): the request goes on another at once, not a try of the budget, as
+        // the platform throws that connection out; within `CLOSED`, should every one be closed
+        if (again(0) && e?.cause?.code === 'UND_ERR_SOCKET' && closed++ < CLOSED) {
+          tries--;
+          continue;
+        }
         if (tries >= this.#retries || !again(0)) throw e;
       }
       if (status && (tries >= this.#retries || !again(status))) throw refusal(status, said);
