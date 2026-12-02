@@ -14,7 +14,7 @@ pub fn system_now() -> SystemTime {
 
 /// The wall clock in nanoseconds since the Unix epoch (0 before it): a producer's and an
 /// owner's epoch.
-pub(crate) fn epoch_nanos() -> u64 {
+pub fn epoch_nanos() -> u64 {
     system_now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64)

@@ -302,34 +302,7 @@ impl Owner {
     /// further than the owner's length (`fetch_bound`).
     async fn fetch(&self, from: usize, seq: u64, max_bytes: u32) -> Result<Vec<Batch>> {
         let (epoch, end) = fetch_bound(&self.log, self.len, seq);
-        let c = Control::FetchLog {
-            log: LogId {
-                stream: self.stream.clone(),
-                writer: OWNER.into(),
-                epoch,
-            },
-            from_seq: seq,
-            max_bytes,
-        };
-        let f = self
-            .mc
-            .call(from, Kind::Control, Bytes::from(serde_json::to_vec(&c)?))
-            .await?;
-        anyhow::ensure!(
-            f.kind == Kind::Batches,
-            "{}",
-            String::from_utf8_lossy(&f.body)
-        );
-        let (mut out, mut b) = (vec![], f.body.clone());
-        while b.len() >= 4 {
-            let n = u32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as usize;
-            let x = Batch::parse(b.slice(4..4 + n))?;
-            b = b.slice(4 + n..);
-            if x.id.first_seq >= seq && x.end_seq() <= end {
-                out.push(x);
-            }
-        }
-        Ok(out)
+        fetch_log(&self.mc, from, &self.stream, (epoch, seq, end), max_bytes).await
     }
 
     /// Node `self.held[i]` takes the owner's log (model `Adopt`), and each batch it lacks of
@@ -359,6 +332,298 @@ impl Owner {
         self.held[i].1 = held;
         Ok(held)
     }
+}
+
+/// Why a fork was refused (`fork`), as a `downcast_ref` of its error says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkRefused {
+    /// The stream forked from is not an owned stream (docs/OWNED-AND-FORKS.md, decision 4:
+    /// "first N" is exact only on an owned stream's dense sequence numbers).
+    NotOwned,
+    /// `at` is past the events its readers read: how many they read.
+    BeyondEnd(u64),
+    /// The stream forked to is a fork of this stream, at another point (its first events are
+    /// this stream's, and a later one is not this fork's).
+    Conflict,
+    /// The stream forked to exists and is no fork of this stream: it holds a writer's
+    /// events, or an owner's that are not the stream's first.
+    Exists,
+}
+
+impl std::fmt::Display for ForkRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ForkRefused::NotOwned => write!(f, "not an owned stream: only one is forked"),
+            ForkRefused::BeyondEnd(len) => write!(f, "past the stream's end: it has {len} events"),
+            ForkRefused::Conflict => write!(f, "the stream forked to holds other events"),
+            ForkRefused::Exists => write!(f, "the stream forked to exists, and is not this fork"),
+        }
+    }
+}
+
+impl std::error::Error for ForkRefused {}
+
+/// The fork event a fork of `from` at `at` writes at its sequence number `at` (decision 7):
+/// its provenance, `{"type":"fork","from":..,"at":..}`.
+/// ponytail: an event's payload, the bytes a client could write too: A's owner can forge a
+/// provenance; a typed control event when F1-4 builds them.
+pub fn fork_event(from: &str, at: u64) -> Vec<u8> {
+    serde_json::json!({ "type": "fork", "from": from, "at": at })
+        .to_string()
+        .into_bytes()
+}
+
+/// The bytes of the batches a fork copies at most in one append (`Owner::append`'s frame
+/// takes 16 MiB, in JSON numbers up to four bytes a byte).
+const FORK_BATCH_BYTES: usize = 256 << 10;
+
+/// What a fork does with the stream it forks to, as its readers read it (`fork_resume`, the
+/// model's `Start(c)`, rule `check_prefix`): `a` is the first `at` events (time, payload) of
+/// the stream forked from, `b` the first of the stream forked to (up to `at + 1` of them).
+/// Ok(true): it holds this fork whole (a retry after the fork finished); Ok(false): it holds a
+/// prefix of `a`, time and bytes alike, and the copy goes on from its length (rule
+/// `resume_len`; nothing yet is a new fork); else `ForkRefused::Exists` if its first event is
+/// not this fork's, and `ForkRefused::Conflict` if a later one is not.
+pub fn fork_resume(
+    a: &[(u64, Bytes)],
+    b: &[(u64, Bytes)],
+    fork: &[u8],
+) -> Result<bool, ForkRefused> {
+    for (k, e) in b.iter().enumerate() {
+        if resume_step(k as u64, a.get(k), e, fork)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `fork_resume` at B's event `k` (`b`), against A's (`a`; None at `at`): Ok(true) at this
+/// fork's event, Ok(false) at A's own.
+fn resume_step(
+    k: u64,
+    a: Option<&(u64, Bytes)>,
+    b: &(u64, Bytes),
+    fork: &[u8],
+) -> Result<bool, ForkRefused> {
+    match a {
+        Some(a) if a == b => Ok(false),
+        None if b.1 == fork => Ok(true),
+        _ if k == 0 => Err(ForkRefused::Exists),
+        _ => Err(ForkRefused::Conflict),
+    }
+}
+
+/// `fork(A, at, B)` (docs/OWNED-AND-FORKS.md, F2-0; the model is `crates/models/src/fork.rs`,
+/// `Forks`): copies owned stream `from`'s first `at` events into owned stream `to`, each at its
+/// sequence number, then the fork event (`fork_event`) at `at`, and returns `to`'s owner, at
+/// `epoch`: its own events go on at `at + 1`. Each batch it appends is `charge`d first (its
+/// bytes and events; the guard it returns is held while the batch is appended). Idempotent on
+/// (`from`, `at`, `to`): a retry after a crash goes on from where the copy got to; one after
+/// the fork finished returns None, and takes nothing over. A refused fork takes nothing over.
+/// While it copies, readers of `to` read a prefix of the fork.
+pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
+    client: &crate::Client,
+    from: &str,
+    at: u64,
+    to: &str,
+    epoch: u64,
+    mut charge: impl FnMut(u64, u64) -> F,
+) -> Result<Option<Owner>> {
+    let mc = client.mesh();
+    // A owned, and held as far as `at` by a node: else refused before anything is read
+    let (_, copies) = ask_all(
+        mc,
+        from,
+        &Control::Owned {
+            stream: from.into(),
+        },
+    )
+    .await?;
+    let copies: Vec<_> = copies.into_iter().filter_map(|c| c.1).collect();
+    if !copies.iter().any(|c| !c.0.is_empty()) {
+        return Err(ForkRefused::NotOwned.into());
+    }
+    let held = copies.iter().map(|c| c.1).max().unwrap_or(0);
+    if at > held {
+        return Err(ForkRefused::BeyondEnd(held).into());
+    }
+    let fork = fork_event(from, at);
+    // Start(c): B as its readers read it, against A, before anything is claimed (rules
+    // `check_prefix`, `committed_only`, `hide_superseded`: A's readers read committed events,
+    // and no superseded owner's, F1-1)
+    let (mut a, mut b) = (Seqs::new(client, from), Seqs::new(client, to));
+    let beyond = |k| anyhow::Error::from(ForkRefused::BeyondEnd(k));
+    let mut k = 0;
+    while let Some(e) = b.next().await? {
+        let x = match k < at {
+            true => Some(a.next().await?.ok_or_else(|| beyond(k))?),
+            false => None,
+        };
+        if resume_step(k, x.as_ref(), &e, &fork)? {
+            return Ok(None);
+        }
+        k += 1;
+    }
+    if b.plain {
+        return Err(ForkRefused::Exists.into());
+    }
+    // what B's best copy holds past what its readers read (an owner's appends no reader was
+    // told of yet: another owner's, or an attempt's that died): compared as well, before
+    // anything is claimed
+    // ponytail: a superseded owner's entry on that copy is compared too, and refuses a fork
+    // its readers would take; the copies of a majority if that ever refuses one
+    let (_, copies) = ask_all(mc, to, &Control::Owned { stream: to.into() }).await?;
+    let copies: Vec<Copy> = (copies.into_iter())
+        .filter_map(|(node, c)| c.map(|(log, held, _)| Copy { node, log, held }))
+        .collect();
+    if let Some(c) = best(&copies).cloned() {
+        while k < c.held {
+            let (run, end) = run_of(&c.log, k);
+            let got = fetch_log(mc, c.node, to, (run, k, end.min(c.held)), 1 << 20).await?;
+            anyhow::ensure!(
+                !got.is_empty(),
+                "node {} holds nothing of {to} at {k}",
+                c.node
+            );
+            for e in got.iter().flat_map(|b| b.events()) {
+                let x = match k < at {
+                    true => Some(a.next().await?.ok_or_else(|| beyond(k))?),
+                    false => None,
+                };
+                if resume_step(k, x.as_ref(), &(e.event_time_us, e.payload), &fork)? {
+                    return Ok(None);
+                }
+                k += 1;
+            }
+        }
+    }
+    let mut o = Owner::takeover(mc.clone(), to, epoch).await?;
+    // B's owner holds what was compared, no more and no less: an append past the look (a
+    // writer's, raced) is no fork's, and the next ask compares it
+    anyhow::ensure!(o.len() == k, "{to} changed as it was compared: ask again");
+    // Copy(c): A's events from B's length (rule `resume_len`), a batch an append, each
+    // charged; fenced by a newer claim of B (rule `fence`)
+    while k < at {
+        let (mut batch, mut bytes) = (vec![], 0);
+        while k + (batch.len() as u64) < at {
+            let Some(e) = a.peek().await? else { break };
+            if !batch.is_empty() && bytes + e.1.len() > FORK_BATCH_BYTES {
+                break;
+            }
+            bytes += e.1.len();
+            batch.push(a.next().await?.expect("peeked"));
+        }
+        if batch.is_empty() {
+            return Err(beyond(k));
+        }
+        let _room = charge(bytes as u64, batch.len() as u64).await?;
+        let events: Vec<(u64, &[u8])> = batch.iter().map(|e| (e.0, &e.1[..])).collect();
+        o.append(&events).await?;
+        k += batch.len() as u64;
+    }
+    // Finish(c): the fork event at `at` (rule `stop_at`)
+    let _room = charge(fork.len() as u64, 1).await?;
+    o.append(&[(crate::clock::epoch_nanos() / 1000, &fork)])
+        .await?;
+    Ok(Some(o))
+}
+
+/// Bytes of an owned stream's events a reader holds ahead of the next sequence number (one
+/// owner log read before the one before it) before it gives up.
+/// ponytail: 64 MiB; read the logs in the order of the runs if a fork ever needs more.
+const AHEAD_BYTES: usize = 64 << 20;
+
+/// An owned stream's events (time, payload) by sequence number from 0, as its readers read
+/// them: a read at a time, never the stream. `plain`: it holds a writer's events too.
+struct Seqs {
+    c: crate::Consumer,
+    next: u64,
+    ahead: std::collections::BTreeMap<u64, (u64, Bytes)>,
+    ahead_bytes: usize,
+    done: bool,
+    plain: bool,
+}
+
+impl Seqs {
+    fn new(client: &crate::Client, stream: &str) -> Seqs {
+        Seqs {
+            c: client.consumer_at(stream, crate::Cursor::new()),
+            next: 0,
+            ahead: Default::default(),
+            ahead_bytes: 0,
+            done: false,
+            plain: false,
+        }
+    }
+
+    /// The next event, None once the readers read no further.
+    async fn peek(&mut self) -> Result<Option<&(u64, Bytes)>> {
+        while !self.done && !self.ahead.contains_key(&self.next) {
+            let events = self.c.poll(1 << 20).await?;
+            self.done = events.is_empty();
+            for e in events {
+                if e.writer != OWNER {
+                    self.plain = true;
+                } else if e.seq >= self.next {
+                    self.ahead_bytes += e.payload.len();
+                    self.ahead.insert(e.seq, (e.event_time_us, e.payload));
+                }
+            }
+            anyhow::ensure!(
+                self.ahead_bytes <= AHEAD_BYTES,
+                "read {} bytes ahead of {}",
+                self.ahead_bytes,
+                self.next
+            );
+        }
+        Ok(self.ahead.get(&self.next))
+    }
+
+    async fn next(&mut self) -> Result<Option<(u64, Bytes)>> {
+        self.peek().await?;
+        let e = self.ahead.remove(&self.next);
+        if let Some(e) = &e {
+            self.next += 1;
+            self.ahead_bytes -= e.1.len();
+        }
+        Ok(e)
+    }
+}
+
+/// The batches of owner log `epoch` of `stream` that node `from` holds from `seq`, below
+/// `end` (`Control::FetchLog`: what a node holds, read or not).
+async fn fetch_log(
+    mc: &MeshClient,
+    from: usize,
+    stream: &str,
+    (epoch, seq, end): (u64, u64, u64),
+    max_bytes: u32,
+) -> Result<Vec<Batch>> {
+    let c = Control::FetchLog {
+        log: LogId {
+            stream: stream.into(),
+            writer: OWNER.into(),
+            epoch,
+        },
+        from_seq: seq,
+        max_bytes,
+    };
+    let f = mc
+        .call(from, Kind::Control, Bytes::from(serde_json::to_vec(&c)?))
+        .await?;
+    // (the node's words, read only if it refused)
+    let said = || String::from_utf8_lossy(&f.body).into_owned();
+    anyhow::ensure!(f.kind == Kind::Batches, "{}", said());
+    let (mut out, mut b) = (vec![], f.body.clone());
+    while b.len() >= 4 {
+        let n = u32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as usize;
+        let x = Batch::parse(b.slice(4..4 + n))?;
+        b = b.slice(4 + n..);
+        if x.id.first_seq >= seq && x.end_seq() <= end {
+            out.push(x);
+        }
+    }
+    Ok(out)
 }
 
 /// The stream's nodes the client reaches, each asked `c` at once: how many nodes the stream
@@ -478,6 +743,70 @@ mod props {
         assert_eq!(runs(&copy(0, &[], 0), 5), vec![(5, 0)]);
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 4), (2, 6));
         assert_eq!(run_of(&[(1, 0), (2, 4), (5, 6)], 9), (5, u64::MAX));
+    }
+
+    proptest::proptest! {
+        /// Why: a retry of a fork (the model's `Start`, rule `check_prefix`) goes on only over
+        /// a prefix of the events it copies, returns only on its own fork whole, and refuses
+        /// anything else: a claimant's event, another fork's event, an event out of place.
+        #[test]
+        fn a_fork_resumes_only_over_its_own_prefix(
+            a in proptest::collection::vec(0u8..3, 0..6),
+            k in 0usize..8,
+            other in proptest::option::of((0usize..8, 3u8..5, proptest::bool::ANY)),
+            done in proptest::bool::ANY,
+        ) {
+            let a: Vec<(u64, Bytes)> = (a.iter().enumerate())
+                .map(|(i, x)| (i as u64, Bytes::from(vec![*x])))
+                .collect();
+            let fork = fork_event("acme/a", a.len() as u64);
+            let k = k.min(a.len());
+            let mut b = a[..k].to_vec();
+            let whole = done && k == a.len();
+            if whole {
+                b.push((7, Bytes::from(fork.clone())));
+            }
+            let mut want = Ok(whole);
+            if let Some((i, x, time)) = other {
+                // an event that is not this fork's, at `i` (in place or past the end): other
+                // bytes, or A's bytes at another time
+                let i = i.min(b.len());
+                let e = match (time, a.get(i)) {
+                    (true, Some(e)) => (e.0 + 1, e.1.clone()),
+                    _ => (0, Bytes::from(vec![x])),
+                };
+                if i == b.len() {
+                    b.push(e);
+                } else {
+                    b[i] = e;
+                }
+                if i <= a.len() {
+                    want = Err(if i == 0 { ForkRefused::Exists } else { ForkRefused::Conflict });
+                }
+            }
+            proptest::prop_assert_eq!(fork_resume(&a, &b, &fork), want);
+        }
+    }
+
+    /// Why: the fork event names what was forked, at what: a fork of another stream or at
+    /// another point is another fork's.
+    #[test]
+    fn a_fork_event_names_its_stream_and_point() {
+        let e: serde_json::Value = serde_json::from_slice(&fork_event("acme/a", 3)).unwrap();
+        assert_eq!(
+            e,
+            serde_json::json!({"type": "fork", "from": "acme/a", "at": 3})
+        );
+        assert_ne!(fork_event("acme/a", 3), fork_event("acme/a", 2));
+        assert_ne!(fork_event("acme/a", 3), fork_event("acme/b", 3));
+        // and a refusal says which (the door passes the words on)
+        assert!(
+            ForkRefused::NotOwned
+                .to_string()
+                .contains("not an owned stream")
+        );
+        assert!(ForkRefused::BeyondEnd(5).to_string().contains("5 events"));
+        assert!(ForkRefused::Conflict.to_string().contains("other events"));
     }
 
     /// A node over TCP that answers `Nodes` with one member and anything else as `answer`

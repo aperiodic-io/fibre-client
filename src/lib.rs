@@ -48,6 +48,7 @@ use bytes::{Buf, Bytes};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use crate::clock::epoch_nanos;
 pub use crate::cursor::{Cursor, now_ms};
 pub use crate::proto::Event;
 
@@ -471,6 +472,15 @@ impl Client {
     pub async fn own(&self, stream: &str) -> Result<owned::Owner> {
         let epoch = crate::clock::epoch_nanos();
         owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
+    }
+
+    /// Forks owned stream `from` at `at` to a new owned stream `to` (`owned::fork`), taking
+    /// `to` over at the clock's epoch if it copies: its owner, whose events go on at `at + 1`.
+    /// None: `to` already is this fork whole (a retry after it finished), and its owner, if
+    /// any, keeps it; take it over (`own`) to write.
+    pub async fn fork(&self, from: &str, at: u64, to: &str) -> Result<Option<owned::Owner>> {
+        let epoch = crate::clock::epoch_nanos();
+        owned::fork(self, from, at, to, epoch, |_, _| async { Ok(()) }).await
     }
 
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
