@@ -156,6 +156,8 @@ class Fake:
             events.append(body)
             if fault == "503-stored":
                 return h.say(503, {"code": "unavailable", "error": "no answer in time"})
+            if fault == "reset-stored":
+                return h.connection.shutdown(socket.SHUT_RDWR)
             return h.say(200, {"epoch": epoch, "seq": len(events) - 1, "next_seq": len(events)})
         if h.command == "POST" and what == "/events":
             fault = self.faults.pop(0) if self.faults else None
@@ -187,6 +189,22 @@ class Fake:
             if fault == "503-stored":
                 return h.say(503, {"code": "unavailable", "error": "no answer in time"})
             return h.say(200, at or {"writer": "http-fake", "epoch": EPOCH, "seq": len(events) - 1})
+        if h.command == "GET" and what == "/events" and "Precog-Owner-Epoch" in h.headers:
+            # an owner's read: its claim's log from `from`, refused as its append is
+            epoch, o = int(h.headers["Precog-Owner-Epoch"]), self.owners.get(name, {"floor": 0, "epoch": 0})
+            events = self.streams.get(name, [])
+            if o["floor"] > epoch:
+                return h.say(404, {"code": "deleted", "error": "the stream is deleted", "deleted_below": o["floor"]})
+            if o["epoch"] > epoch:
+                return h.say(409, {"code": "fenced", "error": "fenced", "epoch": o["epoch"]})
+            if o["epoch"] != epoch or not o.get("held"):
+                return h.say(409, {"code": "reclaim", "error": "this gateway holds no owner of the stream at that epoch"})
+            at = int(q.get("from", 0))
+            got = []
+            for i, b in enumerate(events[at : at + self.page_size]):
+                e = _event(b, at + i)
+                got.append({"seq": e["seq"], **({"text": e["text"]} if "text" in e else {"base64": e["base64"]})})
+            return h.say(200, {"events": got, "next_seq": len(events)})
         if h.command == "GET" and what == "/events":
             if self.cut_reads:
                 self.cut_reads -= 1

@@ -83,8 +83,21 @@ export interface Owner {
   /** Appends one event at the stream's next sequence number; with `expectSeq`, only there.
    *  `timeUs`: the event's time, microseconds since 1970 (now). Sent again only after 429. */
   append(body: string | Uint8Array, options?: { expectSeq?: number; timeUs?: number }): Promise<{ epoch: bigint; seq: number; next_seq: number }>;
+  /** The claim's log from `from` (0), a page of it, each event with its `seq`, and the
+   *  sequence number the next event takes (up to what is acknowledged; no superseded owner's). */
+  read(options?: { from?: number; maxBytes?: number }): Promise<{ events: { seq: number; body: Uint8Array }[]; next_seq: number }>;
   /** Gives an encoding owner's encoder back. */
   close(): Promise<void>;
+}
+
+/** An agent's journal of its tool calls (`Precog.journal`). */
+export interface Journal {
+  readonly stream: string;
+  /** Its claim's epoch. */
+  readonly epoch: bigint;
+  /** The result recorded for step `id`, or `fn`'s result, recorded (as JSON). A replica a
+   *  newer claim superseded is refused (`Fenced`) and records nothing. */
+  step<T>(id: string, fn: () => T | Promise<T>): Promise<T>;
 }
 
 export class Precog {
@@ -115,6 +128,9 @@ export class Precog {
   claim(stream: string, options?: { encode?: boolean }): Promise<Owner>;
   /** The owner of a claim made before, by its epoch (no request until its first append). */
   owner(stream: string, epoch: bigint, options?: { nextSeq?: number; encode?: boolean }): Owner;
+  /** An agent's journal of its tool calls in `stream`: claims it (fencing every replica
+   *  before), reads what is recorded, and records each step's result once. */
+  journal(stream: string): Promise<Journal>;
   /** The events after `cursor` ('' or none: the start). No events: the stream ends here. */
   read(stream: string, options?: { cursor?: string; maxBytes?: number }): Promise<Page>;
   /** Follows the stream; connects again from its last position when the connection drops.

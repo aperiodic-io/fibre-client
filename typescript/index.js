@@ -285,10 +285,77 @@ export class Precog {
         queue = done.catch(() => {});
         return done;
       },
+      /** The claim's log from sequence number `from`, a page of it (`maxBytes`), each event
+       *  with its `seq`, and the sequence number the next event takes: the log as the gateway's
+       *  owner holds it, up to what is acknowledged, no superseded owner's events. */
+      read: async ({ from = 0, maxBytes } = {}) => {
+        const q = new URLSearchParams({ from, ...(maxBytes && { max_bytes: maxBytes }) });
+        const headers = { ...this.#headers, 'precog-owner-epoch': String(epoch) };
+        const p = await this.#ask('GET', `${at}?${q}`, undefined, (status) => [0, 429, 502, 503].includes(status), headers);
+        return { events: p.events.map(event), next_seq: p.next_seq };
+      },
       /** Gives an encoding owner's encoder back once the appends made before settle. */
       close: () => queue.then(() => encoder?.free()),
     };
     return o;
+  }
+
+  /** An agent's journal of its tool calls in `stream` (crates/models/src/journal.rs): it
+   *  claims the stream, which fences every replica that claimed it before, and reads what is
+   *  recorded. `step(id, fn)` returns the result recorded for `id`, or runs `fn` and records
+   *  its result (JSON) at the end it read (`Precog-Expect-Seq`). A replica a newer claim
+   *  superseded is refused (`Fenced`) and records nothing: its `fn` may have run, and the live
+   *  replica runs the step itself. Each step is recorded once; its tool is run again only
+   *  where a run's result was never recorded (make a tool with side effects idempotent, or
+   *  check before it acts). `Reclaim` and an outcome not known: take a new journal. */
+  async journal(stream) {
+    const owner = await this.claim(stream);
+    const recorded = new Map();
+    const replay = async () => {
+      for (let from = 0; ; ) {
+        const page = await owner.read({ from });
+        for (const e of page.events) {
+          from = e.seq + 1;
+          let entry;
+          try {
+            entry = JSON.parse(new TextDecoder().decode(e.body));
+          } catch {
+            continue; // (not a journal's entry)
+          }
+          if (entry?.step !== undefined && !recorded.has(entry.step)) recorded.set(entry.step, entry.result);
+        }
+        owner.nextSeq = page.next_seq;
+        if (!page.events.length || from >= page.next_seq) return;
+      }
+    };
+    await replay();
+    const step = async (id, fn) => {
+      if (recorded.has(id)) return recorded.get(id);
+      const result = await fn();
+      const body = JSON.stringify({ step: id, result });
+      try {
+        await owner.append(body, { expectSeq: owner.nextSeq });
+      } catch (e) {
+        // (the log's end is not where it was read: read again, and the step may be recorded)
+        if (!(e instanceof SeqMismatch)) throw e;
+        await replay();
+        if (recorded.has(id)) return recorded.get(id);
+        await owner.append(body, { expectSeq: owner.nextSeq });
+      }
+      recorded.set(id, result);
+      return result;
+    };
+    let queue = Promise.resolve();
+    return {
+      stream,
+      epoch: owner.epoch,
+      /** The result recorded for step `id`, or `fn`'s, recorded. Steps go one at a time. */
+      step: (id, fn) => {
+        const done = queue.then(() => step(id, fn));
+        queue = done.catch(() => {});
+        return done;
+      },
+    };
   }
 
   /** The events after `cursor` ('' is the stream's start), whole, and the position after

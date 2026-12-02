@@ -1,5 +1,5 @@
 // Checked by `tsc` (CI, job `sdk-clients`), never run: the declarations say what the tests use.
-import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Owner, type Page } from '../index.js';
+import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page } from '../index.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
   const precog = new Precog({ url, key, retries: 3, backoffMs: 100, idleMs: 30_000 });
@@ -42,5 +42,14 @@ export async function owned(url: string, key: string): Promise<string> {
   }
   await o.close();
   return String(o.epoch);
+}
+
+export async function journaled(url: string, key: string): Promise<number> {
+  const precog = new Precog({ url, key });
+  const journal: Journal = await precog.journal('acme/agent');
+  const n: number = await journal.step('fetch', async () => 1);
+  const page = await (await precog.claim('acme/o')).read({ from: 0, maxBytes: 1 << 20 });
+  const seq: number = page.events[0].seq + page.next_seq;
+  return n + seq + Number(journal.epoch % 2n);
 }
 

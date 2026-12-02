@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 import unittest
@@ -313,4 +314,109 @@ class Owned(unittest.TestCase):
             o.append(b"refused")
         o.append(b)
         self.assertEqual(s.streams["acme/o"][3], Encoder().encode(3, b))
+
+
+class Journals(unittest.TestCase):
+    def door(self):
+        s = Fake()
+        self.addCleanup(s.close)
+        return s, Precog(s.url, "good", backoff=0.001)
+
+    def test_a_journal_returns_a_recorded_step_and_runs_a_new_one_once(self):
+        # Why: an agent restarted, or a second replica of it, claims the session again and
+        # must not run a tool call the session recorded: the journal reads the log after its
+        # claim, a page at a time (events that are no journal's passed over), and returns a
+        # recorded step's result without running it. A new step runs once and is recorded as
+        # {step, result} at the end the journal read, with Precog-Expect-Seq.
+        s, c = self.door()
+        ran = []
+
+        def tool(name):
+            return lambda: ran.append(name) or {"did": name}
+
+        for x in ("x", "y", "z"):
+            c.append("acme/agent", x)
+        first = c.journal("acme/agent")
+        for i in "abcd":
+            self.assertEqual(first.step(i, tool(i)), {"did": i})
+        self.assertEqual(ran, list("abcd"))
+        self.assertEqual(json.loads(s.streams["acme/agent"][6]), {"step": "d", "result": {"did": "d"}})
+        self.assertEqual(s.owned[-1]["Precog-Expect-Seq"], "6")
+        second = c.journal("acme/agent")
+        for i in "abcd":
+            self.assertEqual(second.step(i, tool("again " + i)), {"did": i})
+        self.assertEqual(second.step("e", tool("e")), {"did": "e"})
+        self.assertEqual(ran, list("abcde"))
+        self.assertEqual(s.owned[-1]["Precog-Expect-Seq"], "7")
+
+    def test_a_zombie_replica_is_fenced_at_its_next_step_and_each_step_is_recorded_once(self):
+        # Why: the zombie-agent problem. A replica a newer claim superseded may run a tool
+        # call, but its result is refused (Fenced) and never recorded; the live replica runs
+        # the step itself.
+        s, c = self.door()
+        zombie = c.journal("acme/agent")
+        zombie.step("a", lambda: "zombie a")
+        live = c.journal("acme/agent")
+        self.assertEqual(live.step("a", lambda: "live a"), "zombie a")
+        with self.assertRaises(Fenced) as e:
+            zombie.step("b", lambda: "zombie b")
+        self.assertEqual(e.exception.epoch, live.epoch)
+        self.assertEqual(live.step("b", lambda: "live b"), "live b")
+        log = [json.loads(b) for b in s.streams["acme/agent"]]
+        self.assertEqual(log, [{"step": "a", "result": "zombie a"}, {"step": "b", "result": "live b"}])
+
+    def test_a_step_stored_with_its_answer_lost_and_stepped_again_is_recorded_once(self):
+        # Why: a step's result stored with its answer cut on the way back (no status: an
+        # owner's append is not sent again) fails the step, and the claim is still good. The
+        # caller steps again on the same journal: the tool runs again, and the expected end
+        # turns its append into SeqMismatch; the journal reads the log, finds the step
+        # recorded, and returns the stored result (journal.rs, MC_journal_no_expect).
+        s, c = self.door()
+        journal = c.journal("acme/agent")
+        runs = []
+
+        def pay():
+            runs.append(1)
+            return f"paid {len(runs)}"
+
+        s.faults.append("reset-stored")
+        with self.assertRaises(OSError):
+            journal.step("pay", pay)
+        self.assertEqual(journal.step("pay", pay), "paid 1")
+        self.assertEqual(len(runs), 2)
+        self.assertEqual([json.loads(b) for b in s.streams["acme/agent"]], [{"step": "pay", "result": "paid 1"}])
+        self.assertEqual(s.owned[-1]["Precog-Expect-Seq"], "0")
+
+    def test_model_replicas_racing_on_a_journal_record_each_step_once(self):
+        # Why: the journal's model (crates/models/src/journal.rs): replicas claim, replay,
+        # step and append in any interleaving, with the gateway restarted (Reclaim) and
+        # answers lost (503 after the result was stored), each replica claiming again after
+        # either. Along any walk no step is recorded twice (RecordedOnce), and every result a
+        # replica was given for a step is the one recorded for it.
+        import random
+
+        for walk in range(60):
+            s, c = self.door()
+            rnd, replicas, given = random.Random(walk), [None, None, None], {}
+            for i in range(40):
+                r, fault = rnd.randrange(3), rnd.randrange(10)
+                if fault == 0:
+                    s.restart()
+                elif fault == 1:
+                    s.faults.append("503-stored")
+                try:
+                    if replicas[r] is None:
+                        replicas[r] = c.journal("acme/m")
+                    step = f"step-{rnd.randrange(5)}"
+                    result = replicas[r].step(step, lambda r=r, i=i: f"{r}:{i}")
+                    self.assertEqual(given.setdefault(step, result), result, f"{step} given twice differently")
+                except PrecogError:
+                    replicas[r] = None  # fenced, reclaim or not known: this replica claims again
+                s.faults.clear()
+            log = [json.loads(b) for b in s.streams.get("acme/m", [])]
+            steps = [e["step"] for e in log]
+            self.assertEqual(len(set(steps)), len(steps), f"recorded twice: {steps}")
+            for e in log:
+                if e["step"] in given:
+                    self.assertEqual(given[e["step"]], e["result"])
 

@@ -6,10 +6,15 @@
 //   ... node drive.mjs claim|claim-encoded <stream> <file>...   (claims the stream, then appends
 //   each file: prints the claim and each append as JSON, epochs as strings of their digits)
 //   ... node drive.mjs owned <stream> <epoch> <file>   (appends under a claim made before)
+//   ... PRECOG_REPLICA=<name> PRECOG_EFFECTS=<file> node drive.mjs journal <stream>   (an agent's
+//   replica: takes the session's journal and prints its epoch, then runs each step named on a
+//   line of standard input, its tool writing `<name> <step>` to the effects file, and prints
+//   the step's result; a refusal is printed as the step's `error` and ends it, status 3)
 // append prints where it is stored as JSON, its epoch exact (a bigint, written as its digits);
 // read and tail print an event a line, as a JSON string. A refusal ends it with status 3
 // and `error: <the error's class> <status>` on standard error.
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { Precog, PrecogError } from '../index.js';
 
 const [op, stream, file, ...more] = process.argv.slice(2);
@@ -35,6 +40,20 @@ try {
     for (const f of [file, ...more]) console.log(exact(await o.append(readFileSync(f))));
   } else if (op === 'owned') {
     console.log(exact(await precog.owner(stream, BigInt(file)).append(readFileSync(more[0]))));
+  } else if (op === 'journal') {
+    const [who, effects] = [process.env.PRECOG_REPLICA, process.env.PRECOG_EFFECTS];
+    const journal = await precog.journal(stream);
+    console.log(exact({ epoch: journal.epoch }));
+    for await (const id of createInterface({ input: process.stdin })) {
+      const tool = () => (appendFileSync(effects, `${who} ${id}\n`), { by: who, step: id });
+      try {
+        console.log(exact({ step: id, result: await journal.step(id, tool) }));
+      } catch (e) {
+        if (!(e instanceof PrecogError)) throw e;
+        console.log(exact({ step: id, error: `${e.name} ${e.status}${e.epoch !== undefined ? ` ${e.epoch}` : ''}` }));
+        process.exit(3);
+      }
+    }
   } else if (op === 'read') {
     for (let page = await precog.read(stream); page.events.length; page = await precog.read(stream, { cursor: page.cursor })) print(page);
   } else if (op === 'tail') for await (const page of precog.tail(stream)) print(page);

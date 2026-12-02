@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
-__all__ = ["Precog", "Writer", "Owner", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
+__all__ = ["Precog", "Writer", "Owner", "Journal", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
            "QuotaExceeded", "Fenced", "Reclaim", "SeqMismatch", "Deleted"]
 
 
@@ -234,6 +234,11 @@ class Precog:
         its `epoch`): no request until its first append."""
         return Owner(self, stream, epoch, next_seq, encode)
 
+    def journal(self, stream: str) -> Journal:
+        """An agent's journal of its tool calls in `stream`: claims it, fencing every replica
+        that claimed it before, and reads what is recorded. See `Journal`."""
+        return Journal(self.claim(stream))
+
     def read(self, stream: str, cursor: str = "", max_bytes: int | None = None) -> Page:
         """The events after `cursor` ("" is the stream's start), whole, and the position
         after them. No events: the stream ends here, for now."""
@@ -372,6 +377,17 @@ class Owner:
         else:
             self._encoder = None
 
+    def read(self, from_seq: int = 0, max_bytes: int | None = None) -> dict:
+        """The claim's log from sequence number `from_seq`, a page of it: `events`, each a
+        `(seq, body)`, and `next_seq`, the sequence number the next event takes (the log as the
+        gateway's owner holds it, up to what is acknowledged; no superseded owner's events)."""
+        q = _query(**{"from": from_seq, "max_bytes": max_bytes})
+        page = self._precog._ask("GET", f"{self._path}?{q}", None, lambda s: s in (0, 429, 502, 503),
+                                 {"Precog-Owner-Epoch": str(self.epoch)})
+        events = [(e["seq"], e["text"].encode() if "text" in e else base64.b64decode(e["base64"]))
+                  for e in page["events"]]
+        return {"events": events, "next_seq": page["next_seq"]}
+
     def append(self, body: bytes | str, expect_seq: int | None = None, time_us: int | None = None) -> dict:
         """Appends one event (a `str` is sent as UTF-8) at the stream's next sequence number,
         of the time `time_us` (now, µs); with `expect_seq`, only at that one (`SeqMismatch`):
@@ -399,4 +415,54 @@ class Owner:
                 raise
             self.next_seq = stored["next_seq"]
             return stored
+
+
+class Journal:
+    """An agent's journal of its tool calls (`Precog.journal`; crates/models/src/journal.rs).
+    `step(id, fn)` returns the result recorded for `id`, or runs `fn` and records its result
+    (JSON) at the end it read (`Precog-Expect-Seq`). A replica a newer claim superseded is
+    refused (`Fenced`) and records nothing: its `fn` may have run, and the live replica runs
+    the step itself. Each step is recorded once; its tool runs again only where a run's result
+    was never recorded (make a tool with side effects idempotent, or check before it acts).
+    `Reclaim` and an outcome not known: take a new journal. Steps from several threads go one
+    at a time."""
+
+    def __init__(self, owner: Owner):
+        self._owner, self._recorded, self._lock = owner, {}, threading.Lock()
+        self.stream, self.epoch = owner.stream, owner.epoch
+        self._replay()
+
+    def _replay(self):
+        start = 0
+        while True:
+            page = self._owner.read(start)
+            for seq, body in page["events"]:
+                start = seq + 1
+                try:
+                    entry = json.loads(body)
+                except ValueError:
+                    continue  # (not a journal's entry)
+                if isinstance(entry, dict) and "step" in entry:
+                    self._recorded.setdefault(entry["step"], entry.get("result"))
+            self._owner.next_seq = page["next_seq"]
+            if not page["events"] or start >= page["next_seq"]:
+                return
+
+    def step(self, id: str, fn):
+        """The result recorded for step `id`, or `fn()`'s result, recorded."""
+        with self._lock:
+            if id in self._recorded:
+                return self._recorded[id]
+            result = fn()
+            body = json.dumps({"step": id, "result": result})
+            try:
+                self._owner.append(body, expect_seq=self._owner.next_seq)
+            except SeqMismatch:
+                # (the log's end is not where it was read: read again, and it may be recorded)
+                self._replay()
+                if id in self._recorded:
+                    return self._recorded[id]
+                self._owner.append(body, expect_seq=self._owner.next_seq)
+            self._recorded[id] = result
+            return result
 

@@ -90,6 +90,7 @@ export async function fake({ pageSize = 3 } = {}) {
         events.push(Buffer.concat(parts));
         s.streams.set(name, events);
         if (fault === '503-stored') return say(503, { code: 'unavailable', error: 'no answer in time' });
+        if (fault === 'reset-stored') return req.socket.destroy();
         say(200, { epoch, seq: events.length - 1, next_seq: events.length });
       });
       return;
@@ -129,6 +130,21 @@ export async function fake({ pageSize = 3 } = {}) {
         say(200, { writer: 'http-fake', epoch: EPOCH, seq: events.length - 1 });
       });
       return;
+    }
+    if (req.method === 'GET' && m[2] === '/events' && req.headers['precog-owner-epoch'] !== undefined) {
+      // an owner's read: its claim's log from `from`, refused as its append is
+      const epoch = BigInt(req.headers['precog-owner-epoch']);
+      const o = s.owners.get(name);
+      const events = s.streams.get(name) ?? [];
+      if (o?.floor > epoch) return say(404, { code: 'deleted', error: 'the stream is deleted', deleted_below: o.floor });
+      if (o?.epoch > epoch) return say(409, { code: 'fenced', error: 'fenced', epoch: o.epoch });
+      if (o?.epoch !== epoch || !o.held) return say(409, { code: 'reclaim', error: 'this gateway holds no owner of the stream at that epoch' });
+      const at = Number(u.searchParams.get('from') ?? 0);
+      const got = events.slice(at, at + pageSize).map((b, i) => {
+        const e = event(b, at + i);
+        return { seq: e.seq, ...(e.text !== undefined ? { text: e.text } : { base64: e.base64 }) };
+      });
+      return say(200, { events: got, next_seq: events.length });
     }
     if (req.method === 'GET' && m[2] === '/events') return say(200, page(name, from));
     if (req.method === 'GET' && m[2] === '/tail') {

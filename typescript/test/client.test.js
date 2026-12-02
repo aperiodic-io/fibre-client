@@ -302,3 +302,96 @@ test("an encoding owner sends each event encoded for its claim's log", async (t)
   assert.deepEqual(new Uint8Array(s.streams.get('acme/o')[3]), new Encoder().encode(3, new TextEncoder().encode(b)));
 });
 
+// Why: an agent restarted, or a second replica of it, claims the session again and must not
+// run a tool call the session recorded: the journal reads the log after its claim, a page at
+// a time, and returns a recorded step's result without running it. A new step runs once and
+// is recorded as `{step, result}` at the end the journal read, with Precog-Expect-Seq.
+test('a journal returns a recorded step and runs a new one once, recording it at the end it read', async (t) => {
+  const [s, c] = await door(t);
+  const ran = [];
+  const tool = (name) => async () => (ran.push(name), { did: name });
+  // (events that are no journal's, a page of them: passed over)
+  for (const x of ['x', 'y', 'z']) await c.append('acme/agent', x);
+  const first = await c.journal('acme/agent');
+  for (const id of ['a', 'b', 'c', 'd']) assert.deepEqual(await first.step(id, tool(id)), { did: id });
+  assert.deepEqual(ran, ['a', 'b', 'c', 'd']);
+  assert.deepEqual(JSON.parse(String(s.streams.get('acme/agent')[6])), { step: 'd', result: { did: 'd' } });
+  assert.equal(s.owned.at(-1)['precog-expect-seq'], '6');
+  // a replica: the four recorded steps come back (over pages of three), none runs again
+  const second = await c.journal('acme/agent');
+  for (const id of ['a', 'b', 'c', 'd']) assert.deepEqual(await second.step(id, tool(`again ${id}`)), { did: id });
+  assert.deepEqual(await second.step('e', tool('e')), { did: 'e' });
+  assert.deepEqual(ran, ['a', 'b', 'c', 'd', 'e']);
+  assert.equal(s.owned.at(-1)['precog-expect-seq'], '7');
+});
+
+// Why: the zombie-agent problem. A replica a newer claim superseded may run a tool call, but
+// its result is refused (Fenced) and never recorded; the live replica runs the step itself,
+// and every step is recorded once.
+test('a zombie replica is fenced at its next step, and each step is recorded once', async (t) => {
+  const [s, c] = await door(t);
+  const zombie = await c.journal('acme/agent');
+  await zombie.step('a', async () => 'zombie a');
+  const live = await c.journal('acme/agent');
+  assert.equal(await live.step('a', async () => 'live a'), 'zombie a');
+  await assert.rejects(zombie.step('b', async () => 'zombie b'), (e) => e instanceof Fenced && e.epoch === live.epoch);
+  assert.equal(await live.step('b', async () => 'live b'), 'live b');
+  const log = s.streams.get('acme/agent').map((b) => JSON.parse(String(b)));
+  assert.deepEqual(log, [{ step: 'a', result: 'zombie a' }, { step: 'b', result: 'live b' }]);
+});
+
+// Why: the journal's model (crates/models/src/journal.rs): replicas claim, replay, step and
+// append in any interleaving, with the gateway restarted (Reclaim) and answers lost (503 after
+// the result was stored), each replica claiming again after either. Along any walk, no step
+// is recorded twice (RecordedOnce), and every result a replica was given for a step is the
+// one recorded for it: a step runs again only where its result was never recorded.
+test('model: replicas racing on a journal record each step once, and return what is recorded', async (t) => {
+  for (let walk = 0; walk < 60; walk++) {
+    const [s, c] = await door(t);
+    let seed = walk + 1;
+    const rand = (n) => ((seed = (seed * 48271) % 2147483647) % n);
+    const replicas = [null, null, null];
+    const given = new Map();
+    for (let i = 0; i < 40; i++) {
+      const r = rand(3);
+      const fault = rand(10);
+      if (fault === 0) s.restart();
+      else if (fault === 1) s.faults.push('503-stored');
+      try {
+        replicas[r] ??= await c.journal('acme/m');
+        const id = `step-${rand(5)}`;
+        const result = await replicas[r].step(id, async () => `${r}:${i}`);
+        if (given.has(id)) assert.equal(result, given.get(id), `${id} given twice differently`);
+        given.set(id, result);
+      } catch (e) {
+        if (!(e instanceof PrecogError)) throw e;
+        replicas[r] = null; // fenced, reclaim or not known: this replica claims again
+      }
+      s.faults.length = 0;
+    }
+    const log = (s.streams.get('acme/m') ?? []).map((b) => JSON.parse(String(b)));
+    const steps = log.map((e) => e.step);
+    assert.equal(new Set(steps).size, steps.length, `recorded twice: ${steps}`);
+    for (const e of log) if (given.has(e.step)) assert.equal(given.get(e.step), e.result);
+  }
+});
+
+// Why: a step's result stored with its answer cut on the way back (no status: an owner's
+// append is not sent again) fails the step, and the claim is still good. The caller steps
+// again on the same journal: the tool runs again (its result never came back), and the
+// expected end turns its append into SeqMismatch; the journal reads the log, finds the step
+// recorded, and returns the stored result. One record (crates/models/src/journal.rs,
+// MC_journal_no_expect: without the expected end it is recorded twice).
+test('a step stored with its answer lost and stepped again is recorded once, returning what was stored', async (t) => {
+  const [s, c] = await door(t);
+  const journal = await c.journal('acme/agent');
+  let runs = 0;
+  const pay = async () => `paid ${++runs}`;
+  s.faults.push('reset-stored');
+  await assert.rejects(journal.step('pay', pay), (e) => !(e instanceof PrecogError));
+  assert.equal(await journal.step('pay', pay), 'paid 1');
+  assert.equal(runs, 2);
+  assert.deepEqual(s.streams.get('acme/agent').map((b) => JSON.parse(String(b))), [{ step: 'pay', result: 'paid 1' }]);
+  assert.equal(s.owned.at(-1)['precog-expect-seq'], '0');
+});
+
