@@ -1098,6 +1098,11 @@ pub struct Hello {
     pub token: String,
     /// Set when the connecting side is a mesh node (peer link).
     pub node_id: Option<u32>,
+    /// A peer's identity in what others record it holds (`Node::asker`: its boot, and the
+    /// streams it has given up): what it holds of the replicates it sends on this link is of
+    /// that one (RepairSkip's `from_b`). A node before it sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
 }
 
 /// Live subscription request.
@@ -1312,9 +1317,10 @@ pub enum Control {
         /// none (0: a node before the binary format, which read JSON), is refused.
         #[serde(default)]
         format: u8,
-        /// This boot of the asker (its `Inventory::incarnation`): a log it acknowledged whole
-        /// by replicate in this boot is left out (RepairSkip). 0, as a node of a release
-        /// before it sends, has acknowledged nothing.
+        /// The asker's identity in what this node records it holds (`Node::asker`: its boot,
+        /// and the streams it has given up since): a log it acknowledged or sent whole under it
+        /// is left out (RepairSkip). 0, as a node of a release before it sends, holds nothing
+        /// recorded.
         #[serde(default)]
         asker: u64,
     },

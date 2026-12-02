@@ -237,6 +237,7 @@ async fn dial(addr: &Addr, token: &str, timeout: Duration) -> Result<Arc<RpcClie
     let hello = Hello {
         token: token.into(),
         node_id: None,
+        incarnation: None,
     };
     let hello = Bytes::from(serde_json::to_vec(&hello)?);
     let speaks = c.call(Kind::Hello, hello, timeout).await?;
