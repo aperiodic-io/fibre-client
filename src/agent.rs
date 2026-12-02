@@ -6,7 +6,8 @@
 //!   to; [`Message::reply`] keeps the id, [`Consumer::reply`] takes the reply with it. The id
 //!   is also the event's dedup id, so a request (or reply) sent again is stored once. No
 //!   timeout: the broker has no scheduled messages, so a requester bounds its own wait.
-//! - **Session**: two streams, [`session`]'s input and output, each followed from a cursor.
+//! - **Session**: two streams, [`session`]'s input and output (under `<tenant>/agents/`, as
+//!   every agent stream), each followed from a cursor.
 //! - **Checkpoint**: [`Producer::checkpoint`] puts a reader's stream, cursor and state on a
 //!   compacted stream under a key (the newest per key survives); [`Client::restore`] reads it
 //!   back, and the reader goes on with `consumer_at(&cp.stream, cp.cursor)`.
@@ -22,9 +23,10 @@ pub fn inbox(tenant: &str, id: &str) -> String {
     format!("{tenant}/agents/{id}/inbox")
 }
 
-/// Session `id`'s (input, output) streams.
+/// Session `id`'s (input, output) streams: under `<tenant>/agents/`, as every agent stream, which
+/// the HTTP door keeps raw (`precog_gateway::http::raw_stream`).
 pub fn session(tenant: &str, id: &str) -> (String, String) {
-    let s = format!("{tenant}/sessions/{id}");
+    let s = format!("{tenant}/agents/sessions/{id}");
     (format!("{s}/in"), format!("{s}/out"))
 }
 
@@ -180,7 +182,10 @@ mod props {
         assert_eq!(inbox("acme", "a1"), "acme/agents/a1/inbox");
         assert_eq!(
             session("acme", "s1"),
-            ("acme/sessions/s1/in".into(), "acme/sessions/s1/out".into())
+            (
+                "acme/agents/sessions/s1/in".into(),
+                "acme/agents/sessions/s1/out".into()
+            )
         );
     }
 
@@ -245,6 +250,28 @@ mod props {
         assert!(matching(&[event(b"not a message".to_vec())], "r-1").is_err());
     }
 
+    /// Why: a message is these bytes in every SDK: the TypeScript and Python SDKs' tests hold
+    /// the same (`clients/typescript/test/mailbox.test.js`, `clients/python/tests/test_agent.py`),
+    /// so the three interoperate whatever an id holds: serde_json's escapes, the short ones and
+    /// `\u00XX` in lower case for the other controls, and nothing else.
+    #[test]
+    fn a_message_is_these_bytes_in_every_sdk() {
+        let m = |id: &str, reply_to: &str, body: &'static [u8]| Message {
+            id: id.into(),
+            reply_to: reply_to.into(),
+            body: Bytes::from_static(body),
+        };
+        assert_eq!(
+            m("r-1", "acme/r", b"q").encode(),
+            b"[\"r-1\",\"acme/r\"]\nq"
+        );
+        let odd = "a\nb\"c\\d\u{1}\u{1f}\u{7f}/é\u{2028}🌍";
+        let enc = m(odd, "", &[0, 10, 255]).encode();
+        let head = &enc[..enc.iter().position(|&b| b == b'\n').unwrap()];
+        let want = "[\"a\\nb\\\"c\\\\d\\u0001\\u001f\u{7f}/é\u{2028}🌍\",\"\"]";
+        assert_eq!(std::str::from_utf8(head).unwrap(), want);
+    }
+
     proptest! {
         /// Why: a request's id and reply stream are how its reply finds the requester; any
         /// string, a newline in it included, must come back as sent, and the body byte for byte.
@@ -261,7 +288,7 @@ mod props {
             logs in prop::collection::btree_map(("[a-z\n]{0,4}", any::<u64>()), any::<u64>(), 0..6),
             state in prop::collection::vec(any::<u8>(), 0..64),
         ) {
-            let stream = "acme/sessions/s/in".to_string();
+            let stream = "acme/agents/sessions/s/in".to_string();
             let cursor: Cursor = (logs.into_iter())
                 .map(|((writer, epoch), s)| (LogId { stream: stream.clone(), writer, epoch }, s))
                 .collect();

@@ -142,6 +142,13 @@ export class Precog {
   /** Deletes the stream: `deleted_below`, the epoch (a bigint, as `Event.epoch`) every
    *  writer log below which is deleted. Sent again only after 429. */
   delete(stream: string): Promise<{ deleted_below: bigint }>;
+  /** Sends a message to an agent's inbox or a reply stream: raw, its id its dedup id. */
+  send(stream: string, message: OutMessage): Promise<{ writer: string; epoch: bigint; seq: number }>;
+  /** A requester whose replies come to `replyTo` (under `<tenant>/agents/`; else a `TypeError`);
+   *  `cursor`: the one it saved, after a restart. */
+  requester(replyTo: string, options?: { cursor?: string }): Requester;
+  /** Agent `id`'s mailbox, from its group's committed position. */
+  mailbox(tenant: string, id: string): Mailbox;
   list(options?: { prefix?: string; after?: string; limit?: number }): Promise<{ streams: string[]; more: boolean }>;
   usage(options?: { fromMs?: number; toMs?: number }): Promise<Usage>;
   /** A cassette for an agent's model client (docs/PROXY.md): the proxy's base URL for
@@ -154,3 +161,39 @@ export class Precog {
     headers: Record<string, string>;
   };
 }
+
+/** A request or a reply as it is sent: the Rust SDK's `agent::Message`. */
+export interface OutMessage {
+  id: string;
+  /** The stream its reply goes to ('': none). */
+  replyTo?: string;
+  body?: string | Uint8Array;
+}
+/** A message as it is read. */
+export interface Message {
+  id: string;
+  replyTo: string;
+  body: Uint8Array;
+}
+export interface Requester {
+  readonly replyTo: string;
+  /** Where it reads its replies on from: save it with a request to wait again after a restart. */
+  cursor: string | undefined;
+  /** Sends a request under `id` (a random one): the id. */
+  request(stream: string, body: string | Uint8Array, options?: { id?: string }): Promise<string>;
+  /** The reply to request `id`, or `null` if none came in `timeoutMs` (30 s). */
+  reply(id: string, options?: { timeoutMs?: number }): Promise<Message | null>;
+}
+export interface Mailbox {
+  readonly stream: string;
+  /** The next messages, or the first to come in `waitMs` (30 s); none after that. */
+  next(options?: { waitMs?: number }): Promise<Message[]>;
+  /** Commits what it read as its group's position. */
+  commit(): Promise<void>;
+}
+export function inbox(tenant: string, id: string): string;
+export function session(tenant: string, id: string): [string, string];
+export function encodeMessage(message: OutMessage): Uint8Array;
+/** A `TypeError` if the event holds no message. */
+export function decodeMessage(bytes: Uint8Array): Message;
+export function reply(request: Message, body: string | Uint8Array): OutMessage;

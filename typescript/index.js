@@ -106,6 +106,56 @@ export function sse() {
   };
 }
 
+/** Agent `id`'s mailbox stream (the Rust SDK's `agent::inbox`). */
+export const inbox = (tenant, id) => `${tenant}/agents/${id}/inbox`;
+/** Session `id`'s input and output streams (`agent::session`). */
+export const session = (tenant, id) => [`${tenant}/agents/sessions/${id}/in`, `${tenant}/agents/sessions/${id}/out`];
+
+/** A request or a reply as an event holds it, the Rust SDK's `Message::encode`: its head
+ *  `[id, replyTo]` as compact JSON (the escapes serde_json makes: JSON.stringify's), a newline,
+ *  the body (a string is sent as UTF-8). `replyTo`: the stream its reply goes to ('': none). */
+export function encodeMessage({ id, replyTo = '', body = '' }) {
+  const head = new TextEncoder().encode(`${JSON.stringify([id, replyTo])}\n`);
+  body = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+  const out = new Uint8Array(head.length + body.length);
+  out.set(head);
+  out.set(body, head.length);
+  return out;
+}
+
+/** The message an event holds (`Message::decode`); a `TypeError` if it holds none. */
+export function decodeMessage(bytes) {
+  const at = bytes.indexOf(10);
+  let head;
+  try {
+    head = at < 0 ? null : JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, at)));
+  } catch {}
+  if (!Array.isArray(head) || head.length !== 2 || !head.every((x) => typeof x === 'string')) {
+    throw new TypeError('not an agent message');
+  }
+  return { id: head[0], replyTo: head[1], body: bytes.slice(at + 1) };
+}
+
+/** The messages of a page: an event that holds none is passed over, with a warning (an inbox
+ *  takes any writer's events: one is never taken for a message, nor stops its reader). */
+function messages(page, stream) {
+  return page.events.flatMap((e) => {
+    try {
+      return [decodeMessage(e.body)];
+    } catch {
+      console.warn(`precog: passed over ${stream} seq ${e.seq}: not an agent message`);
+      return [];
+    }
+  });
+}
+
+/** Whether `stream` is an agent convention's (`<tenant>/agents/...`): the HTTP door writes and
+ *  reads those raw, as the Rust SDK's producers do. */
+const agentStream = (stream) => /^[^/]+\/agents\/./.test(stream);
+
+/** The reply to request `m`: its id, for its `replyTo` stream (`Message::reply`). */
+export const reply = (m, body) => ({ id: m.id, replyTo: '', body });
+
 export class Precog {
   #url;
   #headers;
@@ -437,6 +487,86 @@ export class Precog {
       }
       if (!signal?.aborted) await sleep(this.#backoffMs * 2 ** Math.min(tries, 6));
     }
+  }
+
+  /** Sends `message` (`{ id, replyTo, body }`) to `stream`, an agent's inbox or a
+   *  requester's reply stream (a stream under `<tenant>/agents/`, which the door keeps raw), as the Rust SDK's `Producer::message` does: its correlation id its
+   *  dedup id, so a message sent again is stored once where the nodes keep dedup ids. Sent again after no answer, 429, 502 or 503: a duplicate
+   *  is a reader's to pass over (a reply is taken by its id). Where it is stored. */
+  send(stream, message) {
+    const headers = { ...this.#headers, 'precog-dedup-id': encodeURIComponent(message.id) };
+    const again = (status) => [0, 429, 502, 503].includes(status);
+    return this.#ask('POST', `${path(stream)}/events`, encodeMessage(message), again, headers);
+  }
+
+  /** A requester whose replies come to `replyTo` (a stream of its own, under
+   *  `<tenant>/agents/`, e.g. `acme/agents/<requester>/replies`: one request at a time,
+   *  as the Rust SDK's `Consumer::reply`; crates/models/src/mailbox.rs). `cursor`: the
+   *  position it saved, to wait again after a restart. */
+  requester(replyTo, { cursor } = {}) {
+    if (!agentStream(replyTo)) throw new TypeError(`a reply stream is an agent stream, <tenant>/agents/...: ${replyTo}`);
+    // the reply stream's position now: a seek to now (one, for a requester's first request;
+    // counted against the tenant's rate as a seek), past the replies stored before it
+    const end = async () => (await this.read(replyTo, { fromTimeUs: Date.now() * 1000, maxBytes: 1 })).cursor;
+    const r = {
+      replyTo,
+      /** Where it reads its replies on from: save it with a request to wait again after a
+       *  restart (the model's `persist_cursor`). */
+      cursor,
+      /** Sends a request (`body`) to `stream` under `id` (a random one): the id. Its reply
+       *  stream's position is taken first, so a reply that comes before the wait is read
+       *  (`cursor_before_send`). */
+      request: async (stream, body, { id = crypto.randomUUID() } = {}) => {
+        r.cursor ??= await end();
+        await this.send(stream, { id, replyTo, body });
+        return id;
+      },
+      /** The reply to request `id` (`{ id, replyTo, body }`), passing over every other (a late
+       *  reply to a request given up, a duplicate: `match_by_id`), or `null` if none came in
+       *  `timeoutMs`. */
+      reply: async (id, { timeoutMs = 30_000 } = {}) => {
+        const signal = AbortSignal.timeout(timeoutMs);
+        for await (const page of this.tail(replyTo, { cursor: r.cursor ?? '', signal })) {
+          const got = messages(page, replyTo);
+          r.cursor = page.cursor;
+          const found = got.find((m) => m.id === id);
+          if (found) return found;
+        }
+        return null;
+      },
+    };
+    return r;
+  }
+
+  /** Agent `id`'s mailbox (`inbox(tenant, id)`), read as the Rust SDK's `Client::mailbox`:
+   *  from where its group (`id`) committed, else its start, so what is sent while it is down
+   *  waits for it. `commit` once its replies are sent (`commit_after_reply`). */
+  mailbox(tenant, id) {
+    const stream = inbox(tenant, id);
+    const at = `${path(stream)}/cursor?${new URLSearchParams({ group: id })}`;
+    let cursor;
+    return {
+      stream,
+      /** The next messages (`{ id, replyTo, body }`): those there, or the first to come in
+       *  `waitMs`; none after that. */
+      next: async ({ waitMs = 30_000 } = {}) => {
+        cursor ??= (await this.#idempotent('GET', at)).cursor;
+        let page = await this.read(stream, { cursor });
+        if (page.events.length === 0 && waitMs > 0) {
+          for await (const p of this.tail(stream, { cursor, signal: AbortSignal.timeout(waitMs) })) {
+            page = p;
+            break;
+          }
+        }
+        const got = messages(page, stream);
+        cursor = page.cursor;
+        return got;
+      },
+      /** Commits what it read as its group's position: a restart reads on from here. */
+      commit: async () => {
+        if (cursor !== undefined) await this.#ask('POST', at, cursor, (status) => [0, 429, 502, 503].includes(status));
+      },
+    };
   }
 
   /** Deletes the stream: everything appended to it before the delete is applied. Like an

@@ -14,6 +14,8 @@ CLI's arguments and environment:
     ... python3 drive.py history <stream>   (a PrecogSession's get_items, as JSON)
     ... python3 drive.py journal-log <stream>   (claims the stream and prints each event of
     its log, as JSON, a line)
+    ... python3 drive.py request <inbox> <reply_to> <id> <body>, reply <reply_to> <id>
+    <timeout_ms> [<cursor>]   (an agent's requester: as drive.mjs's)
 read and tail print an event a line, as a JSON string. A refusal ends it with status 3 and
 `error: <the error's class> <status>` on standard error."""
 
@@ -130,6 +132,14 @@ try:
     elif op == "tail":
         for page in precog.tail(stream):
             show(page)
+    elif op == "request":
+        asker = precog.requester(file)
+        asker.request(stream, sys.argv[5], id=sys.argv[4])
+        print(json.dumps(asker.cursor))
+    elif op == "reply":
+        cursor = sys.argv[5] if len(sys.argv) > 5 else None
+        r = precog.requester(stream, cursor=cursor).reply(file, timeout=int(sys.argv[4]) / 1000)
+        print(json.dumps(r.body.decode(), ensure_ascii=False) if r else "none")
     elif op == "ls":
         print("\n".join(precog.list()["streams"]))
     else:

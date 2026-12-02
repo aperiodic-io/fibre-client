@@ -14,6 +14,10 @@
 //   replica: takes the session's journal and prints its epoch, then runs each step named on a
 //   line of standard input, its tool writing `<name> <step>` to the effects file, and prints
 //   the step's result; a refusal is printed as the step's `error` and ends it, status 3)
+//   ... node drive.mjs request <inbox> <replyTo> <id> <body>   (an agent's requester: sends the
+//   request and prints the cursor it saved with it, as JSON)
+//   ... node drive.mjs reply <replyTo> <id> <timeoutMs> [<cursor>]   (waits for request <id>'s
+//   reply, from <cursor> if given: prints its body as a JSON string, or "none")
 // append prints where it is stored as JSON, its epoch exact (a bigint, written as its digits);
 // read and tail print an event a line, as a JSON string. A refusal ends it with status 3
 // and `error: <the error's class> <status>` on standard error.
@@ -76,6 +80,13 @@ try {
         console.log(JSON.stringify(all));
       }
     }
+  } else if (op === 'request') {
+    const asker = precog.requester(file);
+    await asker.request(stream, more[1], { id: more[0] });
+    console.log(JSON.stringify(asker.cursor));
+  } else if (op === 'reply') {
+    const r = await precog.requester(stream, { cursor: more[1] }).reply(file, { timeoutMs: Number(more[0]) });
+    console.log(r ? JSON.stringify(new TextDecoder().decode(r.body)) : 'none');
   } else if (op === 'ls') (await precog.list()).streams.forEach((name) => console.log(name));
   else throw new Error(`not an operation: ${op}`);
 } catch (e) {

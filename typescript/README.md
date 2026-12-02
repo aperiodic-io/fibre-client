@@ -4,6 +4,45 @@ The client of a Precog service's HTTP door (`index.js`): append, read, tail, own
 delete, list, usage. [docs/QUICKSTART.md](../../docs/QUICKSTART.md) shows it with the other
 clients. Node 20.3+, Deno, Bun.
 
+## Agent mailboxes: request and reply by correlation id
+
+The Rust SDK's agent conventions (`precog_client::agent`), byte for byte, so a Rust agent
+answers a TypeScript or Python requester and the other way round. An agent's mailbox is the
+stream `inbox(tenant, id)`; a message is `{ id, replyTo, body }`, sent with its id as its dedup
+id (`send`). The agents' streams are those under `<tenant>/agents/` (a session's under
+`agents/sessions/`), which the door keeps raw, as the Rust SDK writes them: a requester's reply
+stream is one too. Don't put encoded data (a session's log, a recording) under `agents/`.
+
+```js
+import { Precog, inbox, reply } from 'precog';
+const precog = new Precog({ url: process.env.PRECOG_URL, key: process.env.PRECOG_KEY });
+
+// the requester: one reply stream of its own, a request at a time
+const asker = precog.requester('acme/agents/c1/replies');
+const id = await asker.request(inbox('acme', 'a1'), '{"q":"2+2"}');
+const saved = asker.cursor; // keep it to wait again after a restart
+const answer = await asker.reply(id, { timeoutMs: 30_000 }); // null if none came
+
+// the agent: from where its group committed, its replies sent before it commits
+const mailbox = precog.mailbox('acme', 'a1');
+for (const m of await mailbox.next()) await precog.send(m.replyTo, reply(m, 'four'));
+await mailbox.commit();
+```
+
+- **A reply is taken by its id**, passing over every other: a late reply to a request given up,
+  or a duplicate from an agent that died after its reply and before its commit.
+- **No timeout on the service's side**: `reply` bounds its own wait, and gives `null`.
+- **A restart mid-wait** waits again from the cursor saved with the request:
+  `precog.requester(replyTo, { cursor: saved }).reply(id)`.
+- **An event that is not a message** is passed over, with a warning: it never stops a reader.
+- **A mailbox** reads from its group's committed position, so what is sent while the agent is
+  down waits for it, and a request it read and did not commit comes again.
+- **A message sent again** is stored once only where the nodes keep dedup ids
+  (`dedup_window_ms`, off by default): a reader passes duplicates over by id.
+
+Python has the same: `inbox`, `Message(id, reply_to, body)` with `encode`, `decode` and
+`reply`, and `Precog.send`, `requester` and `mailbox` (`clients/python/precog.py`).
+
 ## `precog/resumable-stream`: Vercel's resumable streams, without Redis
 
 The same API as Vercel's [`resumable-stream`](https://www.npmjs.com/package/resumable-stream):

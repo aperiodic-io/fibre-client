@@ -38,7 +38,8 @@ class Fake:
     `garble`: a tail's messages are not JSON. `cut_reads`: so many reads are answered 200 with
     a body that does not parse. Owned streams: `owners` (name -> the newest claim's epoch,
     whether this door holds its owner, the delete's floor), `restart()` (the door holds no
-    owner), `owned` (each owned append's headers, as sent)."""
+    owner), `owned` (each owned append's headers, as sent). Agents: `dedup_ids` (each raw
+    event's `Precog-Dedup-Id`), `groups` ((stream, group) -> its committed position)."""
 
     def __init__(self, page_size: int = 3):
         self.streams: dict[str, list[bytes]] = {}
@@ -50,6 +51,9 @@ class Fake:
         self.drops = 0
         self.owners: dict[str, dict] = {}
         self.owned: list[dict] = []
+        # agents' mailboxes: each raw event's Precog-Dedup-Id, as sent; groups' positions
+        self.dedup_ids: list[str] = []
+        self.groups: dict[tuple[str, str], str] = {}
         self.clock = EPOCH - 1000
         door = self
 
@@ -109,7 +113,7 @@ class Fake:
             prefix, after, limit = q.get("prefix", "acme/"), q.get("after", ""), int(q.get("limit", 100))
             names = sorted(n for n in self.streams if n.startswith(prefix) and n > after)
             return h.say(200, {"streams": names[:limit], "more": len(names) > limit})
-        m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail|/claim)?", u.path)
+        m = re.fullmatch(r"/v1/streams/(.+?)(/events|/tail|/claim|/cursor)?", u.path)
         if not m:
             return h.say(404, {"code": "not_found", "error": "no such request"})
         name, what = unquote(m[1]), m[2]
@@ -121,7 +125,17 @@ class Fake:
             return h.say(400, {"code": "bad_request", "error": "a cursor or a from_time, not both"})
         at = _index(q.get("cursor") or h.headers.get("Last-Event-ID", ""))
         if "from_time" in q and not h.headers.get("Last-Event-ID"):
-            at = int(q["from_time"])
+            # (an event's time is its index: a seek past the last is the stream's end)
+            at = min(int(q["from_time"]), len(self.streams.get(name, [])))
+        if what == "/cursor":
+            if not q.get("group"):
+                return h.say(400, {"code": "bad_request", "error": "a position is a group's: ?group="})
+            if h.command == "POST":
+                self.groups[(name, q["group"])] = body.decode()
+                return h.say(200, {"committed": True})
+            return h.say(200, {"cursor": self.groups.get((name, q["group"]), "")})
+        if h.command == "POST" and what == "/events" and "Precog-Dedup-Id" in h.headers:
+            self.dedup_ids.append(h.headers["Precog-Dedup-Id"])
         if h.command == "DELETE" and not what:
             fault = self.faults.pop(0) if self.faults else None
             if fault == "429":

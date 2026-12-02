@@ -15,6 +15,8 @@ import base64
 import contextlib
 import http.client
 import json
+import logging
+import re
 import socket
 import ssl
 import threading
@@ -24,7 +26,7 @@ from dataclasses import dataclass
 from typing import Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
-__all__ = ["Precog", "Writer", "Owner", "Journal", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
+__all__ = ["Precog", "Writer", "Owner", "Journal", "Message", "Requester", "Mailbox", "inbox", "session", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
            "QuotaExceeded", "Fenced", "Reclaim", "SeqMismatch", "Deleted"]
 
 
@@ -127,6 +129,67 @@ def _path(stream: str) -> str:
 
 def _query(**params) -> str:
     return urlencode({k: v for k, v in params.items() if v is not None})
+
+
+def inbox(tenant: str, id: str) -> str:
+    """Agent `id`'s mailbox stream (the Rust SDK's `agent::inbox`)."""
+    return f"{tenant}/agents/{id}/inbox"
+
+
+def session(tenant: str, id: str) -> tuple[str, str]:
+    """Session `id`'s input and output streams (`agent::session`)."""
+    return f"{tenant}/agents/sessions/{id}/in", f"{tenant}/agents/sessions/{id}/out"
+
+
+@dataclass
+class Message:
+    """A request or a reply, the Rust SDK's `agent::Message`: its correlation id, the stream
+    its reply goes to ("": none), its body (a `str` is sent as UTF-8)."""
+
+    id: str
+    reply_to: str = ""
+    body: bytes | str = b""
+
+    def encode(self) -> bytes:
+        """The event's bytes, `Message::encode`'s: the head `[id, reply_to]` as compact JSON
+        (the escapes serde_json makes), a newline, the body."""
+        head = json.dumps([self.id, self.reply_to], separators=(",", ":"), ensure_ascii=False)
+        body = self.body.encode() if isinstance(self.body, str) else self.body
+        return head.encode() + b"\n" + body
+
+    @staticmethod
+    def decode(payload: bytes) -> Message:
+        """The message an event holds; `ValueError` if it holds none."""
+        head, newline, body = payload.partition(b"\n")
+        try:
+            h = json.loads(head.decode()) if newline else None
+        except ValueError:
+            h = None
+        if not (isinstance(h, list) and len(h) == 2 and all(isinstance(x, str) for x in h)):
+            raise ValueError("not an agent message")
+        return Message(h[0], h[1], body)
+
+    def reply(self, body: bytes | str) -> Message:
+        """The reply to this request: its id, for its `reply_to` stream."""
+        return Message(self.id, "", body)
+
+
+def _messages(page: Page, stream: str) -> list[Message]:
+    """The messages of a page: an event that holds none is passed over, with a warning (an
+    inbox takes any writer's events: one is never taken for a message, nor stops its reader)."""
+    out = []
+    for e in page.events:
+        try:
+            out.append(Message.decode(e.body))
+        except ValueError:
+            logging.getLogger("precog").warning("passed over %s seq %s: not an agent message", stream, e.seq)
+    return out
+
+
+def _agent_stream(stream: str) -> bool:
+    """Whether `stream` is an agent convention's (`<tenant>/agents/...`): the HTTP door writes
+    and reads those raw, as the Rust SDK's producers do."""
+    return re.match(r"[^/]+/agents/.", stream) is not None
 
 
 class Precog:
@@ -316,6 +379,26 @@ class Precog:
             time.sleep(self._backoff * 2 ** min(tries, 6))
             tries += 1
 
+    def send(self, stream: str, message: Message) -> dict:
+        """Sends `message` to `stream`, an agent's inbox or a requester's reply stream (a stream
+        under `<tenant>/agents/`, which the door keeps raw), as the Rust SDK's
+        `Producer::message` does: its correlation id its dedup id, so a message sent again is stored once where the nodes keep dedup ids.
+        Sent again after no answer, 429, 502 or 503: a duplicate is a reader's to pass over (a
+        reply is taken by its id). Where it is stored."""
+        headers = {"Precog-Dedup-Id": quote(message.id, safe="")}
+        again = lambda status: status in (0, 429, 502, 503)  # noqa: E731
+        return self._ask("POST", _path(stream) + "/events", message.encode(), again, headers)
+
+    def requester(self, reply_to: str, cursor: str | None = None) -> Requester:
+        """A requester whose replies come to `reply_to` (a stream of its own under
+        `<tenant>/agents/`, e.g. `acme/agents/<requester>/replies`; else `ValueError`: one
+        request at a time). `cursor`: the position it saved, to wait again after a restart. See `Requester`."""
+        return Requester(self, reply_to, cursor)
+
+    def mailbox(self, tenant: str, id: str) -> Mailbox:
+        """Agent `id`'s mailbox, from where its group (`id`) committed. See `Mailbox`."""
+        return Mailbox(self, tenant, id)
+
     def delete(self, stream: str) -> dict:
         """Deletes the stream: everything appended to it before the delete is applied. Like
         an append, sent again only after 429: a delete that was applied and is sent again also
@@ -495,3 +578,74 @@ class Journal:
             self._recorded[id] = result
             return result
 
+
+
+class Requester:
+    """A requester (`Precog.requester`; crates/models/src/mailbox.rs): sends a request at a time
+    and takes its reply by correlation id from its reply stream, as the Rust SDK's
+    `Consumer::reply`. `cursor` is where it reads its replies on from: save it with a request
+    to wait again after a restart (the model's `persist_cursor`)."""
+
+    def __init__(self, precog: Precog, reply_to: str, cursor: str | None):
+        if not _agent_stream(reply_to):
+            raise ValueError(f"a reply stream is an agent stream, <tenant>/agents/...: {reply_to}")
+        self._precog, self.reply_to, self.cursor = precog, reply_to, cursor
+
+    def request(self, stream: str, body: bytes | str, id: str | None = None) -> str:
+        """Sends a request (`body`) to `stream` under `id` (a random one): the id. Its reply
+        stream's position is taken first, so a reply that comes before the wait is read
+        (`cursor_before_send`)."""
+        # the reply stream's position now: a seek to now (one, for a requester's first request;
+        # counted against the tenant's rate as a seek), past the replies stored before it
+        if self.cursor is None:
+            now_us = time.time_ns() // 1000
+            self.cursor = self._precog.read(self.reply_to, max_bytes=1, from_time_us=now_us).cursor
+        id = id or str(uuid.uuid4())
+        self._precog.send(stream, Message(id, self.reply_to, body))
+        return id
+
+    # ponytail: polls every 50 ms, as the Rust SDK's `reply`; a tail if reply latency matters
+    def reply(self, id: str, timeout: float = 30.0) -> Message | None:
+        """The reply to request `id`, passing over every other (a late reply to a request
+        given up, a duplicate: `match_by_id`), or None if none came in `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            page = self._precog.read(self.reply_to, self.cursor or "")
+            got = _messages(page, self.reply_to)
+            self.cursor = page.cursor
+            found = next((m for m in got if m.id == id), None)
+            if found is not None:
+                return found
+            if not page.events:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.05)
+
+
+class Mailbox:
+    """Agent `id`'s mailbox (`inbox(tenant, id)`), read as the Rust SDK's `Client::mailbox`:
+    from where its group (`id`) committed, else its start, so what is sent while it is down
+    waits for it. `commit` once its replies are sent (`commit_after_reply`)."""
+
+    def __init__(self, precog: Precog, tenant: str, id: str):
+        self._precog, self.stream = precog, inbox(tenant, id)
+        self._at, self._cursor = f"{_path(self.stream)}/cursor?{_query(group=id)}", None
+
+    def next(self, wait: float = 30.0) -> list[Message]:
+        """The next messages: those there, or the first to come in `wait` seconds; none after."""
+        if self._cursor is None:
+            self._cursor = self._precog._idempotent("GET", self._at)["cursor"]
+        deadline = time.monotonic() + wait
+        while True:
+            page = self._precog.read(self.stream, self._cursor)
+            if page.events or time.monotonic() >= deadline:
+                got = _messages(page, self.stream)
+                self._cursor = page.cursor
+                return got
+            time.sleep(0.05)
+
+    def commit(self) -> None:
+        """Commits what it read as its group's position: a restart reads on from here."""
+        if self._cursor is not None:
+            again = lambda status: status in (0, 429, 502, 503)  # noqa: E731
+            self._precog._ask("POST", self._at, self._cursor.encode(), again)

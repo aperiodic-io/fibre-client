@@ -11,5 +11,5 @@
   "types": "./index.d.ts",
   "files": ["index.js", "index.d.ts", "codec.js", "codec.wasm", "resumable-stream.js", "resumable-stream.d.ts"],
   "engines": { "node": ">=20.3" },
-  "scripts": { "prepack": "../codec/build.sh", "test": "node --test test/client.test.js test/model.test.js test/codec.test.js test/resumable-stream.test.js" }
+  "scripts": { "prepack": "../codec/build.sh", "test": "node --test test/client.test.js test/model.test.js test/codec.test.js test/resumable-stream.test.js test/mailbox.test.js" }
 }

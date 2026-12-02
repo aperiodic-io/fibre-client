@@ -1,5 +1,5 @@
 // Checked by `tsc` (CI, job `sdk-clients`), never run: the declarations say what the tests use.
-import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page } from '../index.js';
+import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page, type Message, inbox, reply } from '../index.js';
 import { StreamIdInUse, createResumableStreamContext, type ResumableStreamContext } from '../resumable-stream.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
@@ -66,3 +66,16 @@ export async function journaled(url: string, key: string): Promise<number> {
   return n + seq + Number(journal.epoch % 2n);
 }
 
+
+export async function mailboxes(url: string, key: string): Promise<string> {
+  const precog = new Precog({ url, key });
+  const asker = precog.requester('acme/agents/c/replies', { cursor: undefined });
+  const id: string = await asker.request(inbox('acme', 'a1'), new Uint8Array([1]), { id: 'r-1' });
+  const saved: string | undefined = asker.cursor;
+  const mailbox = precog.mailbox('acme', 'a1');
+  for (const m of await mailbox.next({ waitMs: 10 })) await precog.send(m.replyTo, reply(m, 'ok'));
+  await mailbox.commit();
+  const got: Message | null = await asker.reply(id, { timeoutMs: 10 });
+  const page = await precog.read('acme/agents/c/replies');
+  return `${saved}${got?.replyTo}${page.cursor}`;
+}
