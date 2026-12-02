@@ -781,6 +781,8 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// (`u32`, little endian; the gateway's frames door says it too). A node of a version before it
 /// answered with an empty body: 0.
 /// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`. 3: `Kind::Shadow` and `Kind::Want`.
+/// (A new control request is no new protocol: a node of a version before it refuses the
+/// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
 pub const PEER_PROTOCOL: u32 = 3;
 
 /// A node whose hello answer says a peer protocol below this one's (`peer_protocol`).
@@ -1255,6 +1257,18 @@ pub enum Control {
     Scope {
         token: String,
     },
+    /// What a key opens, as `Scope` says, the key named by its tenant, its id and the digest
+    /// of its secret (`keys::digest`): what a share link holds of the key that gave it, never
+    /// the secret. For the cluster's own token only. Answered `ControlResp::Scope`, by the
+    /// same rule (spec/control/KeyLease.tla: the key is its name and digest there too). A
+    /// node of a version before it refuses it as an unknown op, which a gateway reads as a
+    /// node that cannot say, and asks the next: so it needs no `PEER_PROTOCOL`, whose bump
+    /// would refuse those nodes outright in a rollout (features/upgrade.feature).
+    ScopeOf {
+        tenant: String,
+        key: String,
+        digest: [u8; 32],
+    },
     /// The stream's nodes by this node's list, in the order a request for it tries them
     /// (`Node::nodes_of`): a client asks them itself, not through a node that passes it on.
     Nodes {
@@ -1409,7 +1423,7 @@ pub enum ControlResp {
     Tenants {
         tenants: Vec<(String, usize)>,
     },
-    /// What the key opens (`Control::Scope`); None: it is not taken (no such key, revoked,
+    /// What the key opens (`Control::Scope`, `Control::ScopeOf`); None: it is not taken (no such key, revoked,
     /// expired, or the node's copy is not confirmed within the lease).
     Scope {
         scope: Option<crate::control::Scope>,
@@ -2142,7 +2156,7 @@ mod props {
                 }
             }
             let e = peer_protocol(&[]).unwrap_err().to_string();
-            prop_assert!(e.contains("peer protocol 0") && e.contains("speaks 3"), "{}", e);
+            prop_assert!(e.contains("peer protocol 0") && e.contains(&format!("speaks {PEER_PROTOCOL}")), "{}", e);
         }
     }
 

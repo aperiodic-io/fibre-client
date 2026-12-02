@@ -1,5 +1,6 @@
 // Checked by `tsc` (CI, job `sdk-clients`), never run: the declarations say what the tests use.
 import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page } from '../index.js';
+import { StreamIdInUse, createResumableStreamContext, type ResumableStreamContext } from '../resumable-stream.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
   const precog = new Precog({ url, key, retries: 3, backoffMs: 100, idleMs: 30_000 });
@@ -42,6 +43,18 @@ export async function owned(url: string, key: string): Promise<string> {
   }
   await o.close();
   return String(o.epoch);
+}
+
+
+export async function resumable(url: string, key: string): Promise<string | null> {
+  const ctx: ResumableStreamContext = createResumableStreamContext({ precog: new Precog({ url, key }), keyPrefix: 'acme/chat', waitUntil: null, idleMs: 1000 });
+  const has: null | true | 'DONE' = await ctx.hasExistingStream('c');
+  const made: ReadableStream<string> | null = await ctx.resumableStream('c', () => new ReadableStream<string>(), 3);
+  const resumed: ReadableStream<string> | null | undefined = await ctx.resumeExistingStream('c');
+  await ctx.stop('c');
+  const refused: boolean = await ctx.createNewResumableStream('c', () => new ReadableStream<string>()).then(() => false, (e) => e instanceof StreamIdInUse);
+  if (refused) return 'refused';
+  return has === 'DONE' || !made || !resumed ? null : 'live';
 }
 
 export async function journaled(url: string, key: string): Promise<number> {

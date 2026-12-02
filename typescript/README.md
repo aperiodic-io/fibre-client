@@ -1,0 +1,76 @@
+# precog (TypeScript)
+
+The client of a Precog service's HTTP door (`index.js`): append, read, tail, own a stream,
+delete, list, usage. [docs/QUICKSTART.md](../../docs/QUICKSTART.md) shows it with the other
+clients. Node 20.3+, Deno, Bun.
+
+## `precog/resumable-stream`: Vercel's resumable streams, without Redis
+
+The same API as Vercel's [`resumable-stream`](https://www.npmjs.com/package/resumable-stream):
+`createResumableStreamContext`, `resumableStream`, `createNewResumableStream`,
+`resumeExistingStream` and `hasExistingStream`. Change the import and say where the streams go:
+
+```ts
+import { createResumableStreamContext } from 'precog/resumable-stream';
+import { after } from 'next/server';
+
+// PRECOG_URL and PRECOG_KEY in the environment (or `precog: new Precog({ url, key })`)
+const streams = createResumableStreamContext({ keyPrefix: 'acme/chat', waitUntil: after });
+```
+
+A stream id is the Precog stream `{keyPrefix}/{id}`, so `keyPrefix` is under your key's
+prefix. **A stream id names one answer** (one generation), as Vercel's do: give each
+generation a new id (the AI SDK's `generateId()`) and keep it on the chat while it runs
+(`activeStreamId`). `createNewResumableStream` refuses an id that holds a stream
+(`StreamIdInUse`), and leaves that stream to its producer.
+
+The producer claims the stream (`Precog.claim`) and appends each chunk as an event,
+`{"chunk": "..."}`, then `{"done": true}` at the end. A resume follows that stream from its
+start, less `skipCharacters` (characters as a JavaScript string counts them; a start ignores
+it, as Vercel's does).
+
+What it adds over the original, which holds the stream in the producer's memory and Redis:
+
+- **The producer's process can die.** Every chunk acknowledged is on the nodes' disks, and a
+  reader on another machine resumes it whole. A reader that hears nothing new for `idleMs`
+  (30 s; an option of the context) ends there, so a dead producer leaves no reader waiting.
+  Nothing finishes the answer: start it again under a new id.
+- **Any number of readers, on any device**, follow one stream: each gets the whole text once.
+- **Abort works**: `streams.stop(id)` from any process claims the stream, which fences its
+  producer, and appends `{"stop": true}`, which ends every reader. The producer sees the stop
+  event at once and cancels its source (the model call), even while the model sends nothing.
+  `hasExistingStream` then answers `"DONE"`.
+- **A failure stops the stream**: a model call that fails, or a producer whose gateway
+  restarted (it can append nothing more), appends the stop event by a claim of its own.
+
+`hasExistingStream(id)` answers `null` (no stream), `"DONE"` (it ended or was stopped) or
+`true`. `resumeExistingStream` gives `undefined` for no stream and `null` for one that ended.
+
+The AI SDK's routes: the POST that generates starts a stream under a new id and keeps it on
+the chat; the resume route,
+[`examples/next/app/api/chat/[id]/stream/route.ts`](examples/next/app/api/chat/%5Bid%5D/stream/route.ts),
+loads the chat **for the session's user** (anyone who knows a stream id can read its answer:
+check who asks before you resume one) and resumes its `activeStreamId`:
+
+```ts
+// POST /api/chat: in streamText(...).toUIMessageStreamResponse({ consumeSseStream })
+consumeSseStream: async ({ stream }) => {
+  const streamId = generateId();
+  await saveChat({ id: chatId, activeStreamId: streamId }); // cleared in onFinish
+  await streams.createNewResumableStream(streamId, () => stream);
+},
+```
+
+A stream id with a `.` or `..` path segment is refused with a `TypeError` (it would name
+another stream); ids from `generateId()` have none.
+
+Limits, each with its way up:
+
+- One append a chunk, each acknowledged on disk: a model that streams faster than appends
+  are acknowledged waits for them. Coalescing the chunks that arrive during an append is the
+  upgrade.
+- `hasExistingStream` reads the stream to its last event (an answer: kilobytes).
+- Two calls that start one id at the very same time: a claim fences, so the later one either
+  follows the earlier's answer or ends it there (each reader gets one answer, or the start of
+  one, never two). Start a stream from one place (the POST).
+- A producer keeps a second tail of its own stream open, for the stop event.

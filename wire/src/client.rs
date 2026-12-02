@@ -2071,12 +2071,13 @@ mod model_append_many {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_whose_hello_says_an_older_protocol_is_refused_naming_it() {
         let open = Arc::new(AtomicBool::new(true));
-        for old in [0, 1, 2] {
+        for old in 0..PEER_PROTOCOL {
             let (addr, seen, _) = node(old, Fault::None, open.clone(), Duration::ZERO).await;
             let mc = MeshClient::new(vec![addr], "t".into()).unwrap();
             let e = format!("{:#}", mc.append(0, &batch(0), 1).await.unwrap_err());
             assert!(
-                e.contains(&format!("peer protocol {old}")) && e.contains("speaks 3"),
+                e.contains(&format!("peer protocol {old}"))
+                    && e.contains(&format!("speaks {PEER_PROTOCOL}")),
                 "{e}"
             );
             assert!(seen.lock().is_empty(), "{old}: sent {:?}", seen.lock());

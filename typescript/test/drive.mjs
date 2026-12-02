@@ -6,6 +6,10 @@
 //   ... node drive.mjs claim|claim-encoded <stream> <file>...   (claims the stream, then appends
 //   each file: prints the claim and each append as JSON, epochs as strings of their digits)
 //   ... node drive.mjs owned <stream> <epoch> <file>   (appends under a claim made before)
+//   ... node drive.mjs resume <id> <skip>   (resumes chat <id> of resumable-stream, prefix
+//   acme/chat: prints "resumed" once it reads, then the text as a JSON string at its end;
+//   "none" for no stream, "done" for one that ended)
+//   ... node drive.mjs stop <id>, has <id>   (stops it; prints hasExistingStream as JSON)
 //   ... PRECOG_REPLICA=<name> PRECOG_EFFECTS=<file> node drive.mjs journal <stream>   (an agent's
 //   replica: takes the session's journal and prints its epoch, then runs each step named on a
 //   line of standard input, its tool writing `<name> <step>` to the effects file, and prints
@@ -16,6 +20,7 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Precog, PrecogError } from '../index.js';
+import { createResumableStreamContext } from '../resumable-stream.js';
 
 const [op, stream, file, ...more] = process.argv.slice(2);
 const precog = new Precog({ url: process.env.PRECOG_URL, key: process.env.PRECOG_KEY });
@@ -57,7 +62,21 @@ try {
   } else if (op === 'read') {
     for (let page = await precog.read(stream); page.events.length; page = await precog.read(stream, { cursor: page.cursor })) print(page);
   } else if (op === 'tail') for await (const page of precog.tail(stream)) print(page);
-  else if (op === 'ls') (await precog.list()).streams.forEach((name) => console.log(name));
+  else if (op === 'resume' || op === 'stop' || op === 'has') {
+    const chats = createResumableStreamContext({ precog, keyPrefix: 'acme/chat' });
+    if (op === 'stop') await chats.stop(stream);
+    else if (op === 'has') console.log(JSON.stringify(await chats.hasExistingStream(stream)));
+    else {
+      const text = await chats.resumeExistingStream(stream, Number(file));
+      if (!text) console.log(text === null ? 'done' : 'none');
+      else {
+        console.log('resumed');
+        let all = '';
+        for await (const chunk of text) all += chunk;
+        console.log(JSON.stringify(all));
+      }
+    }
+  } else if (op === 'ls') (await precog.list()).streams.forEach((name) => console.log(name));
   else throw new Error(`not an operation: ${op}`);
 } catch (e) {
   if (!(e instanceof PrecogError)) throw e;
