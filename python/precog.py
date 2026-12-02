@@ -27,7 +27,7 @@ from typing import Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
 __all__ = ["Precog", "Writer", "Owner", "Journal", "Message", "Requester", "Mailbox", "inbox", "session", "Event", "Page", "PrecogError", "Unauthorized", "Forbidden", "RateLimited",
-           "QuotaExceeded", "Fenced", "Reclaim", "SeqMismatch", "Deleted"]
+           "QuotaExceeded", "Fenced", "Reclaim", "SeqMismatch", "Deleted", "ForkRefused"]
 
 
 class PrecogError(Exception):
@@ -77,6 +77,13 @@ class Deleted(PrecogError):
     """404 `deleted`: the stream was deleted below `deleted_below` (an epoch)."""
 
 
+class ForkRefused(PrecogError):
+    """409 refusing a fork (`code`): `not_owned` (the stream forked is not owned), `beyond_end`
+    (past its end: it has `len` events), `conflict` (the stream forked to is a fork of it at
+    another point), `exists` (the stream forked to is no fork of it). Nothing was taken over."""
+
+
+_FORK_REFUSED = ("not_owned", "beyond_end", "conflict", "exists")
 _TYPED = {401: Unauthorized, 403: Forbidden, 429: RateLimited, 507: QuotaExceeded}
 # (a status with several codes: the code says which)
 _CODED = {"fenced": Fenced, "reclaim": Reclaim, "seq_mismatch": SeqMismatch, "deleted": Deleted}
@@ -258,7 +265,7 @@ class Precog:
         except (ValueError, KeyError, TypeError, AttributeError):
             body, said, code = {}, f"HTTP {res.status}", None
         e = _CODED.get(code, _TYPED.get(res.status, PrecogError))(res.status, said, code)
-        for field in ("epoch", "next_seq", "deleted_below"):
+        for field in ("epoch", "next_seq", "deleted_below", "len"):
             if field in body:
                 setattr(e, field, body[field])
         return e
@@ -315,6 +322,25 @@ class Precog:
         encoded."""
         at = self._idempotent("POST", _path(stream) + "/claim")
         return Owner(self, stream, at["epoch"], at["next_seq"], encode)
+
+    def fork(self, stream: str, at: int, to: str) -> Owner | None:
+        """Forks owned `stream` at sequence number `at` to owned stream `to`, of the same tenant:
+        `to` reads as `stream`'s first `at` events, then a fork event `{"at","from","type":
+        "fork"}` at `at`. The owner of `to`'s new claim, whose events go on at `at + 1`; None if
+        `to` already is this fork whole (claim it to write). Asked again, it goes on where a fork
+        cut short got to. Refused: `ForkRefused` (409), `Forbidden` (403: another tenant's).
+        None can be this caller's own fork: a retry after its answer was lost finds it whole."""
+        body = json.dumps({"at": at, "to": to}).encode()
+        try:
+            f = self._ask("POST", _path(stream) + "/fork", body, lambda status: status in (0, 429, 502, 503))
+        except PrecogError as e:
+            if e.status != 409 or e.code not in _FORK_REFUSED:
+                raise
+            refused = ForkRefused(e.status, str(e), e.code)
+            if hasattr(e, "len"):
+                refused.len = e.len
+            raise refused from None
+        return None if f.get("whole") else Owner(self, to, f["epoch"], f["next_seq"], False)
 
     def owner(self, stream: str, epoch: int, next_seq: int | None = None, encode: bool = False) -> Owner:
         """The owner of a claim of `stream` made before (by this process or another that kept

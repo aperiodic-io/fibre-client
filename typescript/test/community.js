@@ -30,7 +30,7 @@ const listening = async (p, child) => {
   }
 };
 
-/** Starts both, for the test `t` (stopped after it): the door's URL, a key to `acme/`, and
+/** Starts both, for the test `t` (stopped after it): the door's URL, a key to `acme/` (`key-bolt`: to `bolt/`), and
  *  `restartGateway()` (killed and started again on its port: it holds no owner after). */
 export async function community(t) {
   const dir = mkdtempSync(join(tmpdir(), 'precog-ts-'));
@@ -39,7 +39,7 @@ export async function community(t) {
   const { token } = JSON.parse(readFileSync(join(dir, 'cluster.json')));
   writeFileSync(join(dir, 'gateway.json'), JSON.stringify({
     listen_http: `127.0.0.1:${httpPort}`, nodes: [`tcp://127.0.0.1:${nodePort}`], node_token: token,
-    tokens: [{ token: 'key-acme', prefixes: ['acme/'] }],
+    tokens: [{ token: 'key-acme', prefixes: ['acme/'] }, { token: 'key-bolt', prefixes: ['bolt/'] }],
   }));
   const run = (name, args) => spawn(bin(name), args, { stdio: ['ignore', 'ignore', openSync(join(dir, `${name}.log`), 'a')] });
   const node = run('precog-node-community', ['serve', '--config', join(dir, 'node-0.json')]);

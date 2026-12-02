@@ -34,6 +34,11 @@ export class Reclaim extends PrecogError {}
 export class SeqMismatch extends PrecogError {}
 /** 404 `deleted`: the stream was deleted below `deletedBelow` (a bigint, an epoch). */
 export class Deleted extends PrecogError {}
+/** 409 refusing a fork (`code`): `not_owned` (the stream forked is not owned), `beyond_end`
+ *  (past its end: it has `len` events), `conflict` (the stream forked to is a fork of it at
+ *  another point), `exists` (the stream forked to is no fork of it). Nothing was taken over. */
+export class ForkRefused extends PrecogError {}
+const FORK_REFUSED = ['not_owned', 'beyond_end', 'conflict', 'exists'];
 
 import { Encoder } from './codec.js';
 
@@ -50,6 +55,7 @@ function refusal(status, said) {
   if (said.epoch !== undefined) e.epoch = said.epoch;
   if (said.next_seq !== undefined) e.nextSeq = said.next_seq;
   if (said.deleted_below !== undefined) e.deletedBelow = said.deleted_below;
+  if (said.len !== undefined) e.len = said.len;
   return e;
 }
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -327,6 +333,24 @@ export class Precog {
   async claim(stream, { encode = false } = {}) {
     const at = await this.#idempotent('POST', `${path(stream)}/claim`);
     return this.owner(stream, at.epoch, { nextSeq: at.next_seq, encode });
+  }
+
+  /** Forks owned stream `from` at sequence number `at` to owned stream `to`, of the same
+   *  tenant: `to` reads as `from`'s first `at` events, then a fork event `{"at","from","type":
+   *  "fork"}` at `at`. The owner of `to`'s new claim, whose events go on at `at + 1`; null if
+   *  `to` already is this fork whole (claim it to write). Asked again, it goes on where a fork
+   *  cut short got to. Refused: `ForkRefused` (409), `Forbidden` (403: another tenant's).
+   *  null can be this caller's own fork: a retry after its answer was lost finds it whole. */
+  async fork({ from, at, to }) {
+    const body = JSON.stringify({ at, to });
+    let f;
+    try {
+      f = await this.#ask('POST', `${path(from)}/fork`, body, (status) => [0, 429, 502, 503].includes(status));
+    } catch (e) {
+      if (e.status === 409 && FORK_REFUSED.includes(e.code)) throw Object.assign(new ForkRefused(e.status, e.message, e.code), e.len !== undefined && { len: e.len });
+      throw e;
+    }
+    return f.whole ? null : this.owner(to, f.epoch, { nextSeq: f.next_seq });
   }
 
   /** The owner of a claim of `stream` made before (by this process or another that kept its

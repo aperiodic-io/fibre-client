@@ -31,6 +31,14 @@ export class Deleted extends PrecogError {
   /** The epoch every claim and writer log below which is deleted. */
   readonly deletedBelow: bigint;
 }
+/** 409 refusing a fork; nothing was taken over. */
+export class ForkRefused extends PrecogError {
+  /** `not_owned` (the stream forked is not owned), `beyond_end` (past its end), `conflict`
+   *  (the stream forked to is a fork of it at another point), `exists` (it is no fork of it). */
+  readonly code: 'not_owned' | 'beyond_end' | 'conflict' | 'exists';
+  /** `beyond_end`: how many events the stream forked has. */
+  readonly len?: number;
+}
 
 /** An event as it was appended, and where it is stored. */
 export interface Event {
@@ -126,6 +134,13 @@ export class Precog {
   /** Takes the stream over as its owner at a new epoch; the gateway holds the owner. Every
    *  event below `nextSeq` is acknowledged. `encode`: the owner's appends are encoded. */
   claim(stream: string, options?: { encode?: boolean }): Promise<Owner>;
+  /** Forks owned stream `from` at sequence number `at` to owned stream `to` (same tenant):
+   *  `to` reads as `from`'s first `at` events, then the fork event `{"at","from","type":"fork"}`
+   *  at `at`. The owner of `to`'s new claim, whose events go on at `at + 1`; null if `to`
+   *  already is this fork whole (claim it to write). Asked again, a fork cut short goes on.
+   *  Refused: `ForkRefused` (409), `Forbidden` (403: another tenant's stream). null can be
+   *  this caller's own fork: a retry after its answer was lost finds it whole. */
+  fork(fork: { from: string; at: number; to: string }): Promise<Owner | null>;
   /** The owner of a claim made before, by its epoch (no request until its first append). */
   owner(stream: string, epoch: bigint, options?: { nextSeq?: number; encode?: boolean }): Owner;
   /** An agent's journal of its tool calls in `stream`: claims it (fencing every replica

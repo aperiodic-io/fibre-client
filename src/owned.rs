@@ -42,6 +42,9 @@ pub struct Owner {
     acked: u64,
 }
 
+/// The longest `Owner::told` waits for the nodes to answer.
+pub const TOLD_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The copy an owner takes over from: the one whose log is of the newest owner, then the one
 /// that holds it furthest (model rule `stamp_epoch`: by the epoch of the log a copy took, not
 /// by its last entry's writer).
@@ -280,14 +283,21 @@ impl Owner {
         let mut seq = from;
         let node = (self.held.iter().find(|h| h.1 >= self.len)).context("no node holds the log")?;
         while seq < self.len {
-            let got = self.fetch(node.0, seq, max_bytes).await?;
+            // (from the batch that holds `seq`: `from` may be inside one, and its events before
+            // `from` are let go)
+            let (epoch, end) = fetch_bound(&self.log, self.len, seq);
+            let run = (epoch, seq, end);
+            let got = fetch_log(&self.mc, node.0, &self.stream, run, max_bytes, true).await?;
             if got.is_empty() {
                 bail!("node {} holds nothing at {seq}", node.0);
             }
             for b in got {
                 bytes += b.bytes.len() as u64;
                 for (k, e) in b.events().enumerate() {
-                    out.push((b.id.first_seq + k as u64, e.payload));
+                    let at = b.id.first_seq + k as u64;
+                    if at >= from {
+                        out.push((at, e.payload));
+                    }
                 }
                 seq = b.end_seq();
             }
@@ -309,6 +319,27 @@ impl Owner {
                 let _ = mc.control(n, &own).await;
             }
         });
+    }
+
+    /// Tells every node what the owner knows acknowledged, as `append` does in the
+    /// background, and waits for them to answer: once it returns, a reader of each node that
+    /// answered reads through the owner's last append (one that did not hears it with the
+    /// owner's next request).
+    /// Best effort: it waits `TOLD_WAIT` at most, and a node that did not answer hears it
+    /// with the owner's next request.
+    pub async fn told(&self) {
+        self.telling().await
+    }
+
+    /// `told`, as a future of its own that holds nothing of the owner: a caller that holds the
+    /// owner behind a lock lets go of it before it waits.
+    pub fn telling(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (mc, own) = (self.mc.clone(), self.own(None, 0));
+        let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
+        async move {
+            let asked = futures_lite(nodes.iter().map(|&n| mc.control(n, &own)));
+            let _ = tokio::time::timeout(TOLD_WAIT, asked).await;
+        }
     }
 
     fn own(&self, batch: Option<Vec<u8>>, gone: u64) -> Control {
@@ -339,7 +370,15 @@ impl Owner {
     /// further than the owner's length (`fetch_bound`).
     async fn fetch(&self, from: usize, seq: u64, max_bytes: u32) -> Result<Vec<Batch>> {
         let (epoch, end) = fetch_bound(&self.log, self.len, seq);
-        fetch_log(&self.mc, from, &self.stream, (epoch, seq, end), max_bytes).await
+        fetch_log(
+            &self.mc,
+            from,
+            &self.stream,
+            (epoch, seq, end),
+            max_bytes,
+            false,
+        )
+        .await
     }
 
     /// Node `self.held[i]` takes the owner's log (model `Adopt`), and each batch it lacks of
@@ -530,7 +569,7 @@ pub async fn fork<G, F: std::future::Future<Output = Result<G>>>(
     if let Some(c) = best(&copies).cloned() {
         while k < c.held {
             let (run, end) = run_of(&c.log, k);
-            let got = fetch_log(mc, c.node, to, (run, k, end.min(c.held)), 1 << 20).await?;
+            let got = fetch_log(mc, c.node, to, (run, k, end.min(c.held)), 1 << 20, false).await?;
             anyhow::ensure!(
                 !got.is_empty(),
                 "node {} holds nothing of {to} at {k}",
@@ -649,6 +688,7 @@ async fn fetch_log(
     stream: &str,
     (epoch, seq, end): (u64, u64, u64),
     max_bytes: u32,
+    holding: bool,
 ) -> Result<Vec<Batch>> {
     let c = Control::FetchLog {
         log: LogId {
@@ -670,7 +710,13 @@ async fn fetch_log(
         let n = u32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as usize;
         let x = Batch::parse(b.slice(4..4 + n))?;
         b = b.slice(4 + n..);
-        if x.id.first_seq >= seq && x.end_seq() <= end {
+        // (the node answers from the batch that holds `seq`: kept if `holding`, else from the
+        // first batch that starts at `seq` or past it)
+        let from = match holding {
+            true => x.end_seq() > seq,
+            false => x.id.first_seq >= seq,
+        };
+        if from && x.end_seq() <= end {
             out.push(x);
         }
     }
@@ -861,8 +907,8 @@ mod props {
     }
 
     /// A node over TCP that answers `Nodes` with one member and anything else as `answer`
-    /// says: its address.
-    async fn fake(answer: fn(u64) -> crate::proto::Frame) -> String {
+    /// says (None: it never answers): its address.
+    async fn fake(answer: fn(&Control, u64) -> Option<crate::proto::Frame>) -> String {
         use crate::proto::{Frame, Member};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -879,6 +925,10 @@ mod props {
                                 3u32.to_le_bytes().to_vec().into(),
                             ),
                             _ => match serde_json::from_slice::<Control>(&f.body).unwrap() {
+                                c @ Control::Own { .. } => match answer(&c, f.req_id) {
+                                    Some(out) => out,
+                                    None => continue,
+                                },
                                 Control::Nodes { .. } => {
                                     let here = Member {
                                         id: 0,
@@ -889,7 +939,10 @@ mod props {
                                     let body = serde_json::to_vec(&r).unwrap();
                                     Frame::new(Kind::ControlResp, f.req_id, body.into())
                                 }
-                                _ => answer(f.req_id),
+                                c => match answer(&c, f.req_id) {
+                                    Some(out) => out,
+                                    None => continue,
+                                },
                             },
                         };
                         let mut b = bytes::BytesMut::new();
@@ -913,7 +966,7 @@ mod props {
     /// did not answer, which it would wait out and take over again.
     #[tokio::test]
     async fn a_refused_takeover_is_said_as_the_refusal() {
-        let door = fake(|id| error(id, "forbidden: an owned stream")).await;
+        let door = fake(|_, id| Some(error(id, "forbidden: an owned stream"))).await;
         let client = crate::Client::connect(&[door], "tok").unwrap();
         let e = client.own("acme/s").await.err().expect("refused");
         assert!(
@@ -927,8 +980,8 @@ mod props {
     /// fence, which the agent is told as `Refused::Fenced`).
     #[tokio::test]
     async fn a_node_that_fails_is_passed_over_and_a_copy_s_answer_counted() {
-        let down = fake(|id| error(id, "node shutting down")).await;
-        let fenced = fake(|id| {
+        let down = fake(|_, id| Some(error(id, "node shutting down"))).await;
+        let fenced = fake(|_, id| {
             let r = ControlResp::Copy {
                 fence: 9,
                 log: vec![],
@@ -936,12 +989,45 @@ mod props {
                 refused: Some(Refused::Fenced(9)),
             };
             let body = serde_json::to_vec(&r).unwrap();
-            crate::proto::Frame::new(Kind::ControlResp, id, body.into())
+            Some(crate::proto::Frame::new(Kind::ControlResp, id, body.into()))
         })
         .await;
         let client = crate::Client::connect(&[down, fenced], "tok").unwrap();
         let e = client.own("acme/s").await.err().expect("fenced");
         let r = e.downcast_ref::<Refused>().copied();
         assert!(matches!(r, Some(Refused::Fenced(9))), "{e:#}");
+    }
+
+    /// Why: `told` is best effort: a node that does not answer (frozen) holds the owner's
+    /// caller up `TOLD_WAIT` at most, not a request's whole deadline, since a door holds the
+    /// owner, and every write of the stream behind it, while it waits.
+    #[tokio::test]
+    async fn told_waits_for_a_frozen_node_no_longer_than_its_bound() {
+        static FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let node = fake(|_, id| {
+            if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let r = ControlResp::Copy {
+                fence: 0,
+                log: vec![],
+                held: 0,
+                refused: None,
+            };
+            let body = serde_json::to_vec(&r).unwrap();
+            Some(crate::proto::Frame::new(Kind::ControlResp, id, body.into()))
+        })
+        .await;
+        let client = crate::Client::connect(&[node], "tok").unwrap();
+        let owner = client.own("acme/s").await.unwrap();
+        FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        let at = crate::clock::now();
+        // (a node's own deadline, `rpc_timeout`, is 1.5 s: twice `TOLD_WAIT` is short of it)
+        let told = tokio::time::timeout(TOLD_WAIT * 2, owner.told()).await;
+        assert!(told.is_ok(), "told waited past {:?}", TOLD_WAIT * 2);
+        assert!(
+            crate::clock::now() - at >= TOLD_WAIT,
+            "told did not wait for the node"
+        );
     }
 }

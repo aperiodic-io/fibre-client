@@ -100,6 +100,7 @@ keeps working.
 | Read from a cursor you saved yourself | `client.consumer_at(stream, cursor)` |
 | Keep the newest value of each key | `producer.put(time, key, value)` on a compacted stream, read with `client.latest(stream)` |
 | List or delete streams | `client.streams(prefix)`, `client.delete(stream)` |
+| Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
 
 The types worth keeping around are `precog_client::{LogId, Addr, Cursor}`: a writer log's id, a
 node address and a reader's position.

@@ -12,6 +12,7 @@ package precog
 // through it.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ownerWriter is the writer of an owned stream's logs (proto's OWNER): one log an owner epoch.
@@ -550,4 +552,253 @@ func (o *Owner) sync(ctx context.Context, i, from int) (uint64, error) {
 	}
 	o.held[i] = held
 	return held, nil
+}
+
+// A ForkRefused's kinds (Rust's owned::ForkRefused; the gateway's 409 codes).
+const (
+	ForkNotOwned  = "not_owned"  // the stream forked is not owned
+	ForkBeyondEnd = "beyond_end" // past the stream's end: it has Len events
+	ForkConflict  = "conflict"   // the stream forked to is a fork of it at another point
+	ForkExists    = "exists"     // the stream forked to is no fork of it
+)
+
+// ForkRefused is a fork refused before anything was taken over: errors.As finds it in Fork's
+// error.
+type ForkRefused struct {
+	Kind string
+	Len  uint64 // ForkBeyondEnd: how many events the stream forked has
+}
+
+func (r *ForkRefused) Error() string {
+	if r.Kind == ForkBeyondEnd {
+		return fmt.Sprintf("precog: fork refused: %s (the stream has %d events)", r.Kind, r.Len)
+	}
+	return "precog: fork refused: " + r.Kind
+}
+
+// forkEvent is the event a fork of from at at writes at at: serde_json's bytes of Rust's
+// owned::fork_event (keys in order; in a string, only `"`, `\` and control characters escaped,
+// \b \t \n \f \r short and the rest \u00xx), so that a fork one SDK cut short another goes on
+// with.
+func forkEvent(from string, at uint64) []byte {
+	b := fmt.Appendf(nil, `{"at":%d,"from":"`, at)
+	for _, r := range from {
+		switch {
+		case r == '"' || r == '\\':
+			b = append(b, '\\', byte(r))
+		case r < 0x20:
+			if c := strings.IndexRune("\b\t\n\f\r", r); c >= 0 {
+				b = append(b, '\\', "btnfr"[c])
+			} else {
+				b = fmt.Appendf(b, `\u%04x`, r)
+			}
+		default:
+			b = utf8.AppendRune(b, r)
+		}
+	}
+	return append(b, `","type":"fork"}`...)
+}
+
+// forkBatchBytes is the bytes of the events a fork copies at most in one append (Rust's
+// FORK_BATCH_BYTES).
+const forkBatchBytes = 256 << 10
+
+// Fork forks owned stream from at sequence number at to owned stream to (Rust's Client::fork
+// and owned::fork; the model is precog's crates/models/src/fork.rs, Forks): to reads as from's
+// first at events, times and bytes alike, then forkEvent at at. It returns to's owner, at the
+// wall clock's epoch, whose events go on at at+1; nil and no error if to already is this fork
+// whole (a retry after it finished), whose owner keeps it. Asked again after a fork cut short,
+// it goes on from where the copy got to. Refused (a *ForkRefused) before anything is taken
+// over. Not cancel-safe midway: a ctx cancelled while it copies leaves to claimed with part of
+// the copy and no fork event, which readers read and the next Fork of (from, at, to) goes on
+// from.
+func (cl *Client) Fork(ctx context.Context, from string, at uint64, to string) (*Owner, error) {
+	owned := func(stream string) ([]nodeCopy, error) {
+		req, _ := json.Marshal(map[string]string{"op": "owned", "stream": stream})
+		answers, err := cl.copies(ctx, req)
+		var cs []nodeCopy
+		for n, a := range answers {
+			if a != nil && a.Refused == nil {
+				cs = append(cs, nodeCopy{n, a.Log, a.Held})
+			}
+		}
+		return cs, err
+	}
+	// A owned, and held as far as at by a node: else refused before anything is read
+	cs, err := owned(from)
+	if err != nil {
+		return nil, err
+	}
+	isOwned, held := false, uint64(0)
+	for _, c := range cs {
+		isOwned = isOwned || len(c.log) > 0
+		held = max(held, c.held)
+	}
+	if !isOwned {
+		return nil, &ForkRefused{Kind: ForkNotOwned}
+	}
+	if at > held {
+		return nil, &ForkRefused{Kind: ForkBeyondEnd, Len: held}
+	}
+	fork := forkEvent(from, at)
+	// Start(c): B as its readers read it, against A, before anything is claimed (rules
+	// `check_prefix`, `committed_only`, `hide_superseded`)
+	a, b := cl.seqs(from), cl.seqs(to)
+	k := uint64(0)
+	// step compares B's event k with A's (none at at): done once it is this fork's event
+	step := func(e Event) (bool, error) {
+		var x *Event
+		if k < at {
+			if x, err = a.next(ctx); err != nil {
+				return false, err
+			} else if x == nil {
+				return false, &ForkRefused{Kind: ForkBeyondEnd, Len: k}
+			}
+		}
+		switch {
+		case x != nil && x.EventTimeUs == e.EventTimeUs && bytes.Equal(x.Payload, e.Payload):
+		case x == nil && bytes.Equal(e.Payload, fork):
+			return true, nil
+		case k == 0:
+			return false, &ForkRefused{Kind: ForkExists}
+		default:
+			return false, &ForkRefused{Kind: ForkConflict}
+		}
+		k++
+		return false, nil
+	}
+	for {
+		e, err := b.next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if e == nil {
+			break
+		}
+		if done, err := step(*e); done || err != nil {
+			return nil, err
+		}
+	}
+	if b.plain {
+		return nil, &ForkRefused{Kind: ForkExists}
+	}
+	// what B's best copy holds past what its readers read (an owner's appends no reader was
+	// told of yet), compared as well before anything is claimed
+	if cs, err = owned(to); err != nil {
+		return nil, err
+	}
+	if c := best(cs); c != nil && len(c.log) > 0 {
+		peek := &Owner{cl: cl, stream: to, log: c.log, len: c.held}
+		for k < c.held {
+			got, err := peek.fetch(ctx, c.node, k, 1<<20)
+			if err != nil {
+				return nil, err
+			}
+			if len(got) == 0 {
+				return nil, fmt.Errorf("precog: node %d holds nothing of %s at %d", c.node, to, k)
+			}
+			for _, f := range got {
+				for _, e := range f.events {
+					if done, err := step(e); done || err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	o, err := cl.Own(ctx, to)
+	if err != nil {
+		return nil, err
+	}
+	// B's owner holds what was compared, no more and no less: an append past the look (a
+	// writer's, raced) is no fork's, and the next ask compares it
+	if o.Len() != k {
+		return nil, fmt.Errorf("precog: %s changed as it was compared: ask again", to)
+	}
+	// Copy(c): A's events from B's length (rule `resume_len`), a batch an append; fenced by a
+	// newer claim of B (rule `fence`)
+	for k < at {
+		var batch []OwnedEvent
+		size := 0
+		for k+uint64(len(batch)) < at {
+			e, err := a.peek(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if e == nil || len(batch) > 0 && size+len(e.Payload) > forkBatchBytes {
+				break
+			}
+			size += len(e.Payload)
+			batch = append(batch, OwnedEvent{e.EventTimeUs, e.Payload})
+			_, _ = a.next(ctx)
+		}
+		if len(batch) == 0 {
+			return nil, &ForkRefused{Kind: ForkBeyondEnd, Len: k}
+		}
+		if _, err := o.Append(ctx, batch); err != nil {
+			return nil, err
+		}
+		k += uint64(len(batch))
+	}
+	// Finish(c): the fork event at at (rule `stop_at`)
+	if _, err := o.Append(ctx, []OwnedEvent{{uint64(time.Now().UnixMicro()), fork}}); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// aheadBytes is the bytes of an owned stream's events a reader holds ahead of the next sequence
+// number before it gives up (Rust's AHEAD_BYTES).
+// ponytail: 64 MiB, as Rust's; read the logs in the order of the runs if a fork needs more.
+const aheadBytes = 64 << 20
+
+// seqs is an owned stream's events by sequence number from 0, as its readers read them (Rust's
+// Seqs). plain: it holds a writer's events too.
+type seqs struct {
+	c     *Consumer
+	at    uint64
+	ahead map[uint64]Event
+	bytes int
+	done  bool
+	plain bool
+}
+
+func (cl *Client) seqs(stream string) *seqs {
+	return &seqs{c: cl.ConsumerAt(stream, Cursor{}), ahead: map[uint64]Event{}}
+}
+
+// peek is the next event, nil once the readers read no further.
+func (s *seqs) peek(ctx context.Context) (*Event, error) {
+	for _, ok := s.ahead[s.at]; !s.done && !ok; _, ok = s.ahead[s.at] {
+		evs, err := s.c.Poll(ctx, 1<<20)
+		if err != nil {
+			return nil, err
+		}
+		s.done = len(evs) == 0
+		for _, e := range evs {
+			if e.Writer != ownerWriter {
+				s.plain = true
+			} else if e.Seq >= s.at {
+				s.bytes += len(e.Payload)
+				s.ahead[e.Seq] = e
+			}
+		}
+		if s.bytes > aheadBytes {
+			return nil, fmt.Errorf("precog: read %d bytes ahead of %d", s.bytes, s.at)
+		}
+	}
+	if e, ok := s.ahead[s.at]; ok {
+		return &e, nil
+	}
+	return nil, nil
+}
+
+func (s *seqs) next(ctx context.Context) (*Event, error) {
+	e, err := s.peek(ctx)
+	if e != nil {
+		delete(s.ahead, s.at)
+		s.at++
+		s.bytes -= len(e.Payload)
+	}
+	return e, err
 }

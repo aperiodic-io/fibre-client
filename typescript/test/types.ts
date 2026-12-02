@@ -1,5 +1,5 @@
 // Checked by `tsc` (CI, job `sdk-clients`), never run: the declarations say what the tests use.
-import { Fenced, Forbidden, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page, type Message, inbox, reply } from '../index.js';
+import { Fenced, Forbidden, ForkRefused, Precog, PrecogError, Reclaim, SeqMismatch, Deleted, type Journal, type Owner, type Page, type Message, inbox, reply } from '../index.js';
 import { StreamIdInUse, createResumableStreamContext, type ResumableStreamContext } from '../resumable-stream.js';
 
 export async function session(url: string, key: string): Promise<string[]> {
@@ -78,4 +78,15 @@ export async function mailboxes(url: string, key: string): Promise<string> {
   const got: Message | null = await asker.reply(id, { timeoutMs: 10 });
   const page = await precog.read('acme/agents/c/replies');
   return `${saved}${got?.replyTo}${page.cursor}`;
+}
+
+export async function forks(url: string, key: string): Promise<number> {
+  const precog = new Precog({ url, key });
+  try {
+    const b: Owner | null = await precog.fork({ from: 'acme/a', at: 3, to: 'acme/b' });
+    return b?.nextSeq ?? 0;
+  } catch (e) {
+    if (e instanceof ForkRefused && e.code === 'beyond_end') return e.len ?? 0;
+    throw e;
+  }
 }

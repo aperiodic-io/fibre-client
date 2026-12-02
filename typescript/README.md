@@ -1,7 +1,7 @@
 # precog (TypeScript)
 
 The client of a Precog service's HTTP door (`index.js`): append, read, tail, own a stream,
-delete, list, usage. [docs/QUICKSTART.md](../../docs/QUICKSTART.md) shows it with the other
+fork it, delete, list, usage. [docs/QUICKSTART.md](../../docs/QUICKSTART.md) shows it with the other
 clients. Node 20.3+, Deno, Bun.
 
 ## Agent mailboxes: request and reply by correlation id

@@ -29,7 +29,12 @@ type golden struct {
 	Hello       string            `json:"hello"`
 	Controls    map[string]string `json:"controls"`
 	Responses   map[string]string `json:"responses"`
-	XXH3        []struct {
+	ForkEvents  []struct {
+		From  string `json:"from"`
+		At    uint64 `json:"at"`
+		Event string `json:"event"`
+	} `json:"fork_events"`
+	XXH3 []struct {
 		In   string `json:"in"`
 		Hash string `json:"hash"`
 	} `json:"xxh3"`
@@ -310,6 +315,20 @@ func TestShadowsAndWantsMatchRust(t *testing.T) {
 	for _, bad := range [][]byte{want[6:13], make([]byte, 8*(maxShadow+1))} {
 		if _, err := decodeWant(bad); err == nil {
 			t.Errorf("a want of %d bytes taken", len(bad))
+		}
+	}
+}
+
+// Why: a fork one SDK cut short another goes on with only if both write its fork event alike
+// (Rust's owned::fork_event, serde_json's bytes), whatever the stream's name holds.
+func TestAForkEventIsTheRustSDKsBytes(t *testing.T) {
+	g := loadGolden(t)
+	if len(g.ForkEvents) == 0 {
+		t.Fatal("no fork events in the fixture")
+	}
+	for _, f := range g.ForkEvents {
+		if got := hex.EncodeToString(forkEvent(f.From, f.At)); got != f.Event {
+			t.Fatalf("%q: %s, Rust's %s", f.From, got, f.Event)
 		}
 	}
 }
