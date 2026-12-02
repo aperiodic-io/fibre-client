@@ -36,6 +36,10 @@ pub struct Owner {
     need: usize,
     /// An append's outcome is unknown: the owner takes no other until it takes over again.
     poisoned: bool,
+    /// How much of its log the owner knows acknowledged, which it tells the nodes with every
+    /// request (`Control::Own`'s `acked`): they serve readers that far (F1-1, model rule
+    /// `reads_committed`). Below `len` only while a takeover is not yet held by a majority.
+    acked: u64,
 }
 
 /// The copy an owner takes over from: the one whose log is of the newest owner, then the one
@@ -61,6 +65,13 @@ fn run_of(log: &[(u64, u64)], seq: u64) -> (u64, u64) {
         .rposition(|r| r.1 <= seq)
         .expect("a log starts at 0");
     (log[i].0, log.get(i + 1).map_or(u64::MAX, |r| r.1))
+}
+
+/// The owner log that holds `seq`, and where a fetch of it from there ends: its run's end, and
+/// no further than `len`, what the owner knows acknowledged (past it: an append that failed).
+fn fetch_bound(log: &[(u64, u64)], len: u64, seq: u64) -> (u64, u64) {
+    let (epoch, end) = run_of(log, seq);
+    (epoch, end.min(len))
 }
 
 /// An error that is a node's refusal at a majority, as `Refused` (`downcast_ref`).
@@ -112,6 +123,7 @@ impl Owner {
             held: (0..mc_nodes).map(|n| (n, 0)).collect(),
             need,
             poisoned: false,
+            acked: 0,
         };
         // the copy taken is now the owner's log: a majority takes it, with what it lacks of
         // it. A node that missed a delete hands over what the delete forgot, which the nodes
@@ -142,6 +154,8 @@ impl Owner {
                 }
             }
             if synced >= need {
+                o.acked = o.len;
+                o.tell();
                 return Ok(o);
             }
             anyhow::ensure!(
@@ -218,6 +232,8 @@ impl Owner {
             return Err(refused(why, got, self.need));
         }
         (self.len, self.poisoned) = (end, false);
+        self.acked = end;
+        self.tell();
         Ok(seq)
     }
 
@@ -246,12 +262,26 @@ impl Owner {
         Ok(out)
     }
 
+    /// Tells every node what the owner knows acknowledged, in the background: the next
+    /// request carries it too, but an owner that goes idle would otherwise leave its last
+    /// append unread.
+    fn tell(&self) {
+        let (mc, own) = (self.mc.clone(), self.own(None));
+        let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
+        tokio::spawn(async move {
+            for n in nodes {
+                let _ = mc.control(n, &own).await;
+            }
+        });
+    }
+
     fn own(&self, batch: Option<Vec<u8>>) -> Control {
         Control::Own {
             stream: self.stream.clone(),
             epoch: self.epoch,
             log: self.log.clone(),
             batch,
+            acked: self.acked,
         }
     }
 
@@ -268,9 +298,10 @@ impl Owner {
         }
     }
 
-    /// The batches of the log from `seq` that node `from` holds, up to their run's end.
+    /// The batches of the log from `seq` that node `from` holds, up to their run's end and no
+    /// further than the owner's length (`fetch_bound`).
     async fn fetch(&self, from: usize, seq: u64, max_bytes: u32) -> Result<Vec<Batch>> {
-        let (epoch, end) = run_of(&self.log, seq);
+        let (epoch, end) = fetch_bound(&self.log, self.len, seq);
         let c = Control::FetchLog {
             log: LogId {
                 stream: self.stream.clone(),
@@ -418,6 +449,18 @@ mod props {
         assert_eq!(best(&[a.clone(), b.clone()]).unwrap().node, 0);
         let c = copy(2, &[(1, 0), (3, 1)], 3);
         assert_eq!(best(&[a, b, c]).unwrap().node, 2);
+    }
+
+    /// Why: what the owner fetches of its log, to read it or to catch a node up, ends where
+    /// the log is acknowledged (`len`): its own run has no end, and a batch past `len` is one
+    /// an append that failed left on a node, which `read` returned as the log's (the Go
+    /// owner's review). Older runs end where the next starts.
+    #[test]
+    fn a_fetch_ends_where_the_log_is_acknowledged() {
+        let log = [(1, 0), (2, 4), (5, 6)];
+        assert_eq!(fetch_bound(&log, 9, 7), (5, 9));
+        assert_eq!(fetch_bound(&log, 9, 4), (2, 6));
+        assert_eq!(fetch_bound(&log, 5, 4), (2, 5));
     }
 
     /// Why: the owner's log is the copy's as far as the copy holds it, then its own: a run

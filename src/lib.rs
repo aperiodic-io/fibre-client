@@ -1295,6 +1295,13 @@ impl Consumer {
         }
     }
 
+    /// An event this poll's reads refused (one it cannot decode or put together), said by
+    /// the next poll: for a reader that hands its events on with its position (the HTTP
+    /// door), and must say the refusal instead of a position past it.
+    pub fn take_refused(&mut self) -> Option<anyhow::Error> {
+        self.refused.take()
+    }
+
     /// One read: None when no node had a batch past the cursor.
     async fn poll_batches(&mut self, max_bytes: u32) -> Result<Option<Vec<Event>>> {
         // a cursor that names a log per writer start is folded before a node refuses it, and
@@ -1386,7 +1393,9 @@ impl Consumer {
             let from = self.cursor.get(&b.id.log).copied().unwrap_or(0);
             let events = b.try_events()?.into_iter().filter(|e| e.seq >= from);
             self.cursor.insert(b.id.log.clone(), b.end_seq());
-            if let Some(readers) = self.extents.as_mut() {
+            // (an owner's log holds its events raw, whoever wrote it: never an extents log)
+            let owned = b.id.log.writer == crate::proto::OWNER;
+            if let Some(readers) = self.extents.as_mut().filter(|_| !owned) {
                 let back = readers.batch(&b.id.log, events, &mut out, &mut room);
                 if let Some(to) = back {
                     self.cursor.insert(b.id.log.clone(), to);
@@ -1407,7 +1416,9 @@ impl Consumer {
                 }
                 continue;
             }
-            let Some(logs) = self.chunked.as_mut() else {
+            let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
+                // (an extents reader's position is `resume`)
+                self.resume.insert(b.id.log.clone(), b.end_seq());
                 out.extend(events);
                 continue;
             };
@@ -1948,6 +1959,33 @@ mod props {
         let got = c.take(body.into()).unwrap().unwrap();
         assert!(c.refused.is_none());
         (got, c.cursor().get(&p.log).copied())
+    }
+
+    /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
+    /// HTTP door's), so a consumer reads an owner's log raw whatever it reads other logs as:
+    /// an extents reader (the HTTP door's) or a chunked one would refuse every owner event,
+    /// or hand back its bytes cut. Its position goes past what it read.
+    #[test]
+    fn a_consumer_reads_an_owner_s_log_raw_whatever_it_reads_other_logs_as() {
+        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
+        let log = LogId {
+            stream: "s".into(),
+            writer: crate::proto::OWNER.into(),
+            epoch: 7,
+        };
+        let b = Batch::encode(&log, 3, &[(1, b"raw"), (2, b"\x01also raw")]).unwrap();
+        let mut body = (b.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&b);
+        let modes: [fn(&mut Consumer); 2] = [|c| c.set_extents(true), |c| c.set_chunked(true)];
+        for mode in modes {
+            let mut c = client.consumer_at("s", Default::default());
+            mode(&mut c);
+            let got = c.take(body.clone().into()).unwrap().unwrap();
+            assert!(c.refused.is_none(), "{:?}", c.refused);
+            let got: Vec<_> = got.iter().map(|e| (e.seq, &e.payload[..])).collect();
+            assert_eq!(got, [(3, &b"raw"[..]), (4, b"\x01also raw")]);
+            assert_eq!(c.cursor().get(&log), Some(&5));
+        }
     }
 
     /// Why: an appendable message is what a producer of an LLM's answer sends as it is

@@ -1313,6 +1313,11 @@ pub enum Control {
         /// bytes on the wire come to matter
         #[serde(default)]
         batch: Option<Vec<u8>>,
+        /// How much of `log` the owner knows acknowledged (its length: every sequence number
+        /// below it): the node serves readers that far and no further (F1-1, model rule
+        /// `reads_committed`). 0 from an owner of a release before it: nothing is read yet.
+        #[serde(default)]
+        acked: u64,
     },
     /// This node's copy of an owned stream, promising nothing: `ControlResp::Copy`.
     Owned {
