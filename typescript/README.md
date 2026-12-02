@@ -74,3 +74,9 @@ Limits, each with its way up:
   follows the earlier's answer or ends it there (each reader gets one answer, or the start of
   one, never two). Start a stream from one place (the POST).
 - A producer keeps a second tail of its own stream open, for the stop event.
+
+## Cassettes: record once, replay in CI
+
+`precog.cassette({ record })`, `cassette({ replay })` and `cassette({ replay, until, record })`
+give the base URL and headers for a model client pointed at the gateway's proxy
+(`new Anthropic({ baseURL, defaultHeaders: headers })`): see `docs/PROXY.md`.

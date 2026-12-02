@@ -83,6 +83,8 @@ function event({ text, base64, ...e }) {
   return { ...e, body };
 }
 const page = (p) => ({ events: p.events.map(event), cursor: p.cursor });
+/** A read's `from_time` parameter, if it has a time. */
+const at = (timeUs) => (timeUs === undefined ? {} : { from_time: String(timeUs) });
 
 /** A parser of server-sent events: give it the text as it arrives, it returns the messages
  *  that are complete (`id`, `data`, `event`; a comment is none). */
@@ -129,6 +131,27 @@ export class Precog {
     this.#retries = retries;
     this.#backoffMs = backoffMs;
     this.#idleMs = idleMs;
+  }
+
+  /** A cassette for an agent's model client (docs/PROXY.md): the base URL of the proxy for
+   *  `upstream` and the headers to send with every call, for `new Anthropic({ baseURL,
+   *  defaultHeaders: headers })` or OpenAI's alike. `record`: the session the calls are
+   *  recorded in. `replay`: the recording that answers them, counted from the first call
+   *  for each cassette; a call the recording does not hold is refused (409). `until` with
+   *  `replay` and `record`: time travel, the first `until` calls from the recording and the
+   *  rest live, all recorded in `record`. */
+  cassette({ upstream = 'anthropic', record, replay, until }) {
+    if (until !== undefined && (replay === undefined || record === undefined)) {
+      throw new TypeError('until goes with replay, and records the rest in record');
+    }
+    if (record === undefined && replay === undefined) throw new TypeError('record, replay or both');
+    const headers = { 'precog-key': this.#headers.authorization.slice('Bearer '.length) };
+    if (replay !== undefined) headers['precog-replay'] = replay;
+    headers['precog-session'] = record ?? `${replay}.replay-${crypto.randomUUID().slice(0, 8)}`;
+    if (until !== undefined) headers['precog-replay-until'] = String(until);
+    // (OpenAI's SDKs take a base URL with its /v1; Anthropic's add it to each path)
+    const baseURL = `${this.#url}/v1/proxy/${upstream}${upstream === 'openai' ? '/v1' : ''}`;
+    return { baseURL, headers };
   }
 
   /** One request, sent again while `again(status)` says its answer allows it (status 0: no
@@ -359,9 +382,10 @@ export class Precog {
   }
 
   /** The events after `cursor` ('' is the stream's start), whole, and the position after
-   *  them. No events: the stream ends here, for now. */
-  async read(stream, { cursor = '', maxBytes } = {}) {
-    const q = new URLSearchParams({ cursor, ...(maxBytes && { max_bytes: maxBytes }) });
+   *  them. No events: the stream ends here, for now. `fromTimeUs` (in place of `cursor`):
+   *  from the first event the service stored at or after that time, microseconds since 1970. */
+  async read(stream, { cursor = '', fromTimeUs, maxBytes } = {}) {
+    const q = new URLSearchParams({ cursor, ...at(fromTimeUs), ...(maxBytes && { max_bytes: maxBytes }) });
     return page(await this.#idempotent('GET', `${path(stream)}/events?${q}`));
   }
 
@@ -371,7 +395,7 @@ export class Precog {
    *  service will not change its mind about (401, 403, 400, 404), and what trying again
    *  cannot change: no such host, a certificate it does not trust, an answer that does not
    *  parse. */
-  async *tail(stream, { cursor = '', signal } = {}) {
+  async *tail(stream, { cursor = '', fromTimeUs, signal } = {}) {
     // (a name no request can carry is the caller's error, as a read's: not a connection's)
     const named = path(stream);
     for (let tries = 0; !signal?.aborted; tries++) {
@@ -380,8 +404,8 @@ export class Precog {
       const alive = () => setTimeout(() => idle.abort(), this.#idleMs);
       let timer = alive();
       try {
-        const at = `${this.#url}${named}/tail?${new URLSearchParams({ cursor })}`;
-        const res = await this.#fetch(at, { headers: this.#headers, signal: cut });
+        const url = `${this.#url}${named}/tail?${new URLSearchParams({ cursor, ...at(fromTimeUs) })}`;
+        const res = await this.#fetch(url, { headers: this.#headers, signal: cut });
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw refusal(res.status, await res.text().then(parse).catch(() => ({})));
         }
@@ -397,7 +421,8 @@ export class Precog {
               // and the answer to that says whether it is for good)
               if ((ended = m.event === 'error')) break;
               const p = parse(m.data);
-              cursor = p.cursor;
+              // (on from the page: the time was where it started)
+              [cursor, fromTimeUs] = [p.cursor, undefined];
               tries = 0;
               yield page(p);
             }

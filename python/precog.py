@@ -151,6 +151,30 @@ class Precog:
         self._headers = {"Authorization": f"Bearer {key}"}
         self._retries, self._backoff, self._timeout, self._idle = retries, backoff, timeout, idle
 
+    def cassette(self, upstream: str = "anthropic", record: str | None = None,
+                 replay: str | None = None, until: int | None = None) -> dict:
+        """A cassette for an agent's model client (docs/PROXY.md): the proxy's `base_url` for
+        `upstream` and the `headers` to send with every call, for `Anthropic(base_url=...,
+        default_headers=...)` or OpenAI's alike. `record`: the session the calls are recorded
+        in. `replay`: the recording that answers them, counted from the first call for each
+        cassette; a call the recording does not hold is refused (409). `until` with `replay`
+        and `record`: time travel, the first `until` calls from the recording and the rest
+        live, all recorded in `record`."""
+        if until is not None and (replay is None or record is None):
+            raise ValueError("until goes with replay, and records the rest in record")
+        if record is None and replay is None:
+            raise ValueError("record, replay or both")
+        headers = {"Precog-Key": self._headers["Authorization"].removeprefix("Bearer ")}
+        if replay is not None:
+            headers["Precog-Replay"] = replay
+        headers["Precog-Session"] = record or f"{replay}.replay-{uuid.uuid4().hex[:8]}"
+        if until is not None:
+            headers["Precog-Replay-Until"] = str(until)
+        # (OpenAI's SDKs take a base URL with its /v1; Anthropic's add it to each path)
+        scheme = "https" if self._tls else "http"
+        base_url = f"{scheme}://{self._host}{self._base}/v1/proxy/{upstream}"
+        return {"base_url": base_url + ("/v1" if upstream == "openai" else ""), "headers": headers}
+
     # ponytail: a connection a request; one kept open between requests if a profile shows
     # the handshakes
     def _send(self, method: str, path: str, body: bytes | None, timeout: float, headers=None):
@@ -239,13 +263,16 @@ class Precog:
         that claimed it before, and reads what is recorded. See `Journal`."""
         return Journal(self.claim(stream))
 
-    def read(self, stream: str, cursor: str = "", max_bytes: int | None = None) -> Page:
+    def read(self, stream: str, cursor: str = "", max_bytes: int | None = None,
+             from_time_us: int | None = None) -> Page:
         """The events after `cursor` ("" is the stream's start), whole, and the position
-        after them. No events: the stream ends here, for now."""
-        q = _query(cursor=cursor, max_bytes=max_bytes)
+        after them. No events: the stream ends here, for now. `from_time_us` (in place of
+        `cursor`): from the first event the service stored at or after that time,
+        microseconds since 1970."""
+        q = _query(cursor=cursor, from_time=from_time_us, max_bytes=max_bytes)
         return _page(self._idempotent("GET", f"{_path(stream)}/events?{q}"))
 
-    def tail(self, stream: str, cursor: str = "") -> Iterator[Page]:
+    def tail(self, stream: str, cursor: str = "", from_time_us: int | None = None) -> Iterator[Page]:
         """Follows the stream from `cursor`: each page of events as it is stored, for as long
         as it is iterated. A connection that drops is opened again from the position after
         the last page given, so no event is lost and none comes twice. Raises what the
@@ -256,7 +283,8 @@ class Precog:
         while True:
             conn = None
             try:
-                conn, res = self._send("GET", f"{_path(stream)}/tail?{_query(cursor=cursor)}", None, self._idle)
+                q = _query(cursor=cursor, from_time=from_time_us)
+                conn, res = self._send("GET", f"{_path(stream)}/tail?{q}", None, self._idle)
                 if 400 <= res.status < 500 and res.status != 429:
                     raise self._refusal(res)
                 message: dict[str, str] = {}
@@ -274,7 +302,8 @@ class Precog:
                         break
                     if "data" in message:
                         page = _page(json.loads(message["data"]))
-                        cursor, tries = page.cursor, 0
+                        # (on from the page: the time was where it started)
+                        cursor, from_time_us, tries = page.cursor, None, 0
                         yield page
                     message = {}
             except _NO_ANSWER as e:

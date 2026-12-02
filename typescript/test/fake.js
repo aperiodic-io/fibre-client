@@ -51,7 +51,12 @@ export async function fake({ pageSize = 3 } = {}) {
     if (!m) return say(404, { code: 'not_found', error: 'no such request' });
     const name = decodeURIComponent(m[1]);
     if (!name.startsWith('acme/')) return say(403, { code: 'forbidden', error: `forbidden: ${name}` });
-    const from = index(u.searchParams.get('cursor') ?? req.headers['last-event-id']);
+    // (a fake's time is an event's index; the door's rules: not with a cursor, and a
+    // reconnect's Last-Event-ID over it)
+    const [cursor, time] = [u.searchParams.get('cursor'), u.searchParams.get('from_time')];
+    if (time !== null && cursor) return say(400, { code: 'bad_request', error: 'a cursor or a from_time, not both' });
+    const at = req.headers['last-event-id'] ?? (time === null ? undefined : null);
+    const from = at === null ? Number(time) : index(cursor || at);
     if (req.method === 'DELETE' && !m[2]) {
       const fault = s.faults.shift();
       if (fault === '429') return say(429, { code: 'rate_limited', error: 'over the rate: try again' });

@@ -8,6 +8,10 @@ CLI's arguments and environment:
     ... python3 drive.py owned <stream> <epoch> <file>   (appends under a claim made before)
     ... PRECOG_REPLICA=<name> PRECOG_EFFECTS=<file> python3 drive.py journal <stream>   (an
     agent's replica: as drive.mjs's)
+    ... python3 drive.py agent <stream>   (an agent of the OpenAI Agents SDK, a Runner over a
+    model that answers how many items it was given, its session a PrecogSession: a turn a line
+    of stdin, a JSON line out each: `{"turn", "reply", "epoch"}` (its claim's), or `{"turn", "error"}` and status 3)
+    ... python3 drive.py history <stream>   (a PrecogSession's get_items, as JSON)
     ... python3 drive.py journal-log <stream>   (claims the stream and prints each event of
     its log, as JSON, a line)
 read and tail print an event a line, as a JSON string. A refusal ends it with status 3 and
@@ -68,6 +72,47 @@ try:
                 newer = f" {e.epoch}" if hasattr(e, "epoch") else ""
                 print(json.dumps({"step": step, "error": f"{type(e).__name__} {e.status}{newer}"}), flush=True)
                 sys.exit(3)
+    elif op == "agent":
+        import asyncio
+
+        from agents import Agent, Model, ModelResponse, Runner, Usage, set_tracing_disabled
+        from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+        from precog_agents import PrecogSession
+
+        class Counting(Model):
+            # (no network: it answers with how many items of history it was given, and the last)
+            async def get_response(self, system_instructions, input, *args, **kwargs):
+                # (a turn "hold: ..." waits, mid-turn, until the file PRECOG_HOLD names is there)
+                while input[-1]["content"].startswith("hold") and not os.path.exists(os.environ["PRECOG_HOLD"]):
+                    await asyncio.sleep(0.05)
+                said = f"heard {len(input)}: {input[-1]['content']}"
+                text = ResponseOutputText(type="output_text", text=said, annotations=[])
+                out = ResponseOutputMessage(id="m", type="message", role="assistant", status="completed",
+                                            content=[text])
+                return ModelResponse(output=[out], usage=Usage(), response_id=None)
+
+            def stream_response(self, *args, **kwargs):
+                raise NotImplementedError
+
+        set_tracing_disabled(True)
+        agent, session = Agent(name="echo", model=Counting()), PrecogSession(stream, precog)
+        print(json.dumps({"session": stream}), flush=True)
+        for line in sys.stdin:
+            turn = line.strip()
+            try:
+                result = asyncio.run(Runner.run(agent, turn, session=session))
+                print(json.dumps({"turn": turn, "reply": result.final_output, "epoch": str(session._owner.epoch)}),
+                      flush=True)
+            except PrecogError as e:
+                newer = f" {e.epoch}" if hasattr(e, "epoch") else ""
+                print(json.dumps({"turn": turn, "error": f"{type(e).__name__} {e.status}{newer}"}), flush=True)
+                sys.exit(3)
+    elif op == "history":
+        import asyncio
+
+        from precog_agents import PrecogSession
+
+        print(json.dumps(asyncio.run(PrecogSession(stream, precog).get_items())))
     elif op == "journal-log":
         owner, start = precog.claim(stream), 0
         while True:

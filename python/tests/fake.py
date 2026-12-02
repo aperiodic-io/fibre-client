@@ -33,7 +33,7 @@ def _event(body: bytes, seq: int) -> dict:
 class Fake:
     """A door on a free port. `streams` is what it stores. `faults` are taken one an append:
     "429" and "507" refuse it unstored, "503-stored" and "reset-stored" store it and lose the
-    answer. `drop_mid`: the next tail message is cut in half and the connection with it.
+    answer, "late" (an owner's) cuts the connection and stores it after the next owner's read. `drop_mid`: the next tail message is cut in half and the connection with it.
     `drop()`: every open tail's connection goes. `mute`: a tail opened now hears nothing.
     `garble`: a tail's messages are not JSON. `cut_reads`: so many reads are answered 200 with
     a body that does not parse. Owned streams: `owners` (name -> the newest claim's epoch,
@@ -115,7 +115,13 @@ class Fake:
         name, what = unquote(m[1]), m[2]
         if not name.startswith("acme/"):
             return h.say(403, {"code": "forbidden", "error": f"forbidden: {name}"})
+        # (a fake's time is an event's index; the door's rules: not with a cursor, and a
+        # reconnect's Last-Event-ID over it)
+        if "from_time" in q and q.get("cursor"):
+            return h.say(400, {"code": "bad_request", "error": "a cursor or a from_time, not both"})
         at = _index(q.get("cursor") or h.headers.get("Last-Event-ID", ""))
+        if "from_time" in q and not h.headers.get("Last-Event-ID"):
+            at = int(q["from_time"])
         if h.command == "DELETE" and not what:
             fault = self.faults.pop(0) if self.faults else None
             if fault == "429":
@@ -151,6 +157,11 @@ class Fake:
             if o["epoch"] != epoch or not o.get("held"):
                 return h.say(409, {"code": "reclaim", "error": "this gateway holds no owner of the stream at that epoch"})
             expect = h.headers.get("Precog-Expect-Seq")
+            if fault == "late":
+                # (on its way still when the connection is cut: it lands after the next owner's
+                # read is answered, at the end it expected, if that is still the end)
+                self.late = (events, body, expect)
+                return h.connection.shutdown(socket.SHUT_RDWR)
             if expect is not None and int(expect) != len(events):
                 return h.say(409, {"code": "seq_mismatch", "error": "another next sequence number", "next_seq": len(events)})
             events.append(body)
@@ -204,7 +215,12 @@ class Fake:
             for i, b in enumerate(events[at : at + self.page_size]):
                 e = _event(b, at + i)
                 got.append({"seq": e["seq"], **({"text": e["text"]} if "text" in e else {"base64": e["base64"]})})
-            return h.say(200, {"events": got, "next_seq": len(events)})
+            h.say(200, {"events": got, "next_seq": len(events)})
+            if getattr(self, "late", None):
+                (late, b, expect), self.late = self.late, None
+                if expect is None or int(expect) == len(late):
+                    late.append(b)
+            return
         if h.command == "GET" and what == "/events":
             if self.cut_reads:
                 self.cut_reads -= 1

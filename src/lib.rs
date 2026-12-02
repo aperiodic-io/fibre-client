@@ -425,12 +425,27 @@ impl Client {
     /// took effect (or another one did) and that is the answer. Otherwise the outcome is
     /// unknown: the node may still apply it, and `deleted_below` tells when it has.
     pub async fn delete(&self, stream: &str) -> Result<u64> {
-        let node = self.preferred(stream);
-        // (asked of the next node: the delete's own may be the one that fails it)
-        let before = self.floor_at(node + 1, stream).await.ok();
         let c = Control::Delete {
             stream: stream.into(),
         };
+        self.delete_with(stream, c).await
+    }
+
+    /// `delete` by the stream's owner of `epoch` (`Control::DeleteOwned`): refused, deleting
+    /// nothing, if a node of the stream promised a newer owner (the error says `fenced`).
+    pub async fn delete_owned(&self, stream: &str, epoch: u64) -> Result<u64> {
+        let c = Control::DeleteOwned {
+            stream: stream.into(),
+            epoch,
+        };
+        self.delete_with(stream, c).await
+    }
+
+    /// `delete`'s request `c`, sent to one node and no more.
+    async fn delete_with(&self, stream: &str, c: Control) -> Result<u64> {
+        let node = self.preferred(stream);
+        // (asked of the next node: the delete's own may be the one that fails it)
+        let before = self.floor_at(node + 1, stream).await.ok();
         let body = Bytes::from(serde_json::to_vec(&c)?);
         let f = match self.mc.once(node, Kind::Control, body).await {
             Ok((_, f)) => f,

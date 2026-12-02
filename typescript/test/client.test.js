@@ -132,6 +132,25 @@ test('a tail starts from the position it is given', async (t) => {
   }
 });
 
+// Why: a client asks for what happened since a time (`from_time`). A read and a tail start
+// there, a tail whose connection drops goes on from its last page, not from the time again,
+// and a time with a cursor is the caller's error. (The fake's time is an event's index.)
+test('a read and a tail start from a time, and a tail resumes from its page', async (t) => {
+  const [s, c] = await door(t, { pageSize: 2 });
+  for (let i = 0; i < 6; i++) await c.append('acme/s', `e${i}`);
+  assert.deepEqual((await c.read('acme/s', { fromTimeUs: 3 })).events.map(text), ['e3', 'e4']);
+  const stop = new AbortController();
+  const got = [];
+  for await (const page of c.tail('acme/s', { fromTimeUs: 3, signal: stop.signal })) {
+    got.push(...page.events.map(text));
+    if (got.length === 2) s.drop();
+    if (got.length === 3) break;
+  }
+  assert.deepEqual(got, ['e3', 'e4', 'e5']);
+  const { cursor } = await c.read('acme/s');
+  await assert.rejects(c.read('acme/s', { cursor, fromTimeUs: 3 }), (e) => e instanceof PrecogError && e.status === 400);
+});
+
 test('streams are listed and deleted, and usage is asked for a period', async (t) => {
   const [s, c] = await door(t);
   for (const name of ['acme/a', 'acme/b', 'acme/c']) await c.append(name, 'x');
@@ -395,3 +414,26 @@ test('a step stored with its answer lost and stepped again is recorded once, ret
   assert.equal(s.owned.at(-1)['precog-expect-seq'], '0');
 });
 
+
+// Why: a cassette points an agent's model client at the proxy. Recording names the session;
+// a replay counts its calls afresh each time (a test run twice must not go on from the first
+// run's count); time travel needs the session the rest is recorded to; OpenAI's SDKs take a
+// base URL that ends in /v1.
+test('a cassette is the base url and headers that record, replay or time travel', () => {
+  const c = new Precog({ url: 'https://door.example/', key: 'good' });
+  assert.deepEqual(c.cassette({ record: 'acme/run-1' }), {
+    baseURL: 'https://door.example/v1/proxy/anthropic',
+    headers: { 'precog-key': 'good', 'precog-session': 'acme/run-1' },
+  });
+  const a = c.cassette({ replay: 'acme/run-1', upstream: 'openai' });
+  const b = c.cassette({ replay: 'acme/run-1', upstream: 'openai' });
+  assert.equal(a.baseURL, 'https://door.example/v1/proxy/openai/v1');
+  assert.equal(a.headers['precog-replay'], 'acme/run-1');
+  assert.match(a.headers['precog-session'], /^acme\/run-1\.replay-[0-9a-f]{8,}$/);
+  assert.notEqual(a.headers['precog-session'], b.headers['precog-session']);
+  assert.deepEqual(c.cassette({ replay: 'acme/run-1', until: 3, record: 'acme/fork' }).headers, {
+    'precog-key': 'good', 'precog-replay': 'acme/run-1', 'precog-session': 'acme/fork', 'precog-replay-until': '3',
+  });
+  assert.throws(() => c.cassette({ replay: 'acme/run-1', until: 3 }), TypeError);
+  assert.throws(() => c.cassette({}), TypeError);
+});

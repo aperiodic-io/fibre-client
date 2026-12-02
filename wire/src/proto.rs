@@ -1210,6 +1210,15 @@ pub enum Control {
     Delete {
         stream: String,
     },
+    /// `Delete` by the stream's owner of `epoch`, fenced at it (a Durable Streams stream
+    /// expired: `precog_gateway::durable`): refused, deleting nothing, if a node of the stream
+    /// has promised a newer owner (`Refused::Fenced`, with its epoch); else answered as
+    /// `Delete` is. A node of a release before it refuses the request, so it is never served
+    /// as an unfenced delete.
+    DeleteOwned {
+        stream: String,
+        epoch: u64,
+    },
     /// The epoch the stream is deleted below as its nodes have it (0: never deleted). A
     /// caller told a delete's outcome is unknown asks it: above what it was before the
     /// delete was sent, the delete took effect. Answered as `ControlResp::Deleted`.
@@ -1337,6 +1346,18 @@ pub enum Control {
     Owned {
         stream: String,
     },
+}
+
+impl Control {
+    /// A delete's stream, and the owner epoch it is fenced at if it is one's
+    /// (`DeleteOwned`); None: not a delete.
+    pub fn delete_of(self) -> Option<(String, Option<u64>)> {
+        match self {
+            Control::Delete { stream } => Some((stream, None)),
+            Control::DeleteOwned { stream, epoch } => Some((stream, Some(epoch))),
+            _ => None,
+        }
+    }
 }
 
 /// The writer of an owned stream's logs: one log a owner epoch, `(stream, OWNER, epoch)`,
@@ -1951,6 +1972,24 @@ mod tests {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    /// Why: a node serves both deletes by one path (`Node::delete_as`), fenced only for an
+    /// owner's: whatever the stream and epoch, a delete says its stream and fence as sent,
+    /// and over JSON (a node of a release before it refuses the owner's: an unknown variant).
+    #[test]
+    fn a_delete_says_its_stream_and_the_owner_it_is_fenced_at() {
+        let owned = Control::DeleteOwned {
+            stream: "s".into(),
+            epoch: 7,
+        };
+        let wire: Control = serde_json::from_slice(&serde_json::to_vec(&owned).unwrap()).unwrap();
+        assert_eq!(wire.delete_of(), Some(("s".into(), Some(7))));
+        let plain = Control::Delete { stream: "t".into() };
+        assert_eq!(plain.delete_of(), Some(("t".into(), None)));
+        assert_eq!(Control::Owned { stream: "s".into() }.delete_of(), None);
+        let unknown = br#"{"Unheard":{"stream":"s","epoch":7}}"#;
+        assert!(serde_json::from_slice::<Control>(unknown).is_err());
+    }
 
     fn ack() -> impl Strategy<Value = Ack> {
         let status = prop::sample::select(vec![

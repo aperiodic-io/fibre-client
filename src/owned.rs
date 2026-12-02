@@ -170,6 +170,42 @@ impl Owner {
         self.epoch
     }
 
+    /// Whether this owner still holds the stream, as its nodes answer a read that promises
+    /// nothing (`Control::Owned`, `Control::Floor`): a majority answers, none promised a newer
+    /// owner, and none deleted the stream above this owner. Then no other owner appended and
+    /// no delete took the log, and what this owner knows of the log is all of it. Asking
+    /// writes nothing and fences no one (a reader may ask: `Need::Read`).
+    pub async fn current(&self) -> Result<bool> {
+        let owned = Control::Owned {
+            stream: self.stream.clone(),
+        };
+        let floor = Control::Floor {
+            stream: self.stream.clone(),
+        };
+        let asks = self.held.iter().map(|&(n, _)| {
+            let (owned, floor) = (&owned, &floor);
+            async move {
+                let fence = match self.mc.control(n, owned).await {
+                    Ok(ControlResp::Copy { fence, .. }) => fence,
+                    _ => return None,
+                };
+                let deleted = self.mc.control(n, floor).await.ok()?.deleted()?;
+                Some((fence, deleted))
+            }
+        });
+        let said: Vec<(u64, u64)> = futures_lite(asks).await.into_iter().flatten().collect();
+        anyhow::ensure!(
+            said.len() >= self.need,
+            "{} of the {} nodes needed answered",
+            said.len(),
+            self.need
+        );
+        // (deleted below `deleted`: an owner under it is deleted)
+        Ok(said
+            .iter()
+            .all(|&(f, d)| f <= self.epoch && d <= self.epoch))
+    }
+
     /// The sequence number the next event takes: every one below it is acknowledged.
     pub fn len(&self) -> u64 {
         self.len

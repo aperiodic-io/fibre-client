@@ -11,7 +11,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["precog", "precog_codec"]
+py-modules = ["precog", "precog_agents", "precog_codec"]
 # precog_codec loads libprecog_codec.so (.dylib, .dll) from beside itself: setup.py builds it
 # into the wheel (from source, ../codec/build.sh puts it there)
 

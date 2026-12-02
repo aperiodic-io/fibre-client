@@ -19,6 +19,32 @@ class Url(unittest.TestCase):
             Precog(url, "good")
 
 
+class Cassette(unittest.TestCase):
+    def test_a_cassette_is_the_base_url_and_headers_that_record_replay_or_time_travel(self):
+        # Why: a cassette points an agent's model client at the proxy. Recording names the
+        # session; a replay counts its calls afresh each time (a test run twice must not go on
+        # from the first run's count); time travel needs the session the rest is recorded to;
+        # OpenAI's SDKs take a base URL that ends in /v1.
+        c = Precog("https://door.example/", "good")
+        self.assertEqual(c.cassette(record="acme/run-1"), {
+            "base_url": "https://door.example/v1/proxy/anthropic",
+            "headers": {"Precog-Key": "good", "Precog-Session": "acme/run-1"},
+        })
+        a, b = (c.cassette(replay="acme/run-1", upstream="openai") for _ in range(2))
+        self.assertEqual(a["base_url"], "https://door.example/v1/proxy/openai/v1")
+        self.assertEqual(a["headers"]["Precog-Replay"], "acme/run-1")
+        self.assertRegex(a["headers"]["Precog-Session"], r"^acme/run-1\.replay-[0-9a-f]{8,}$")
+        self.assertNotEqual(a["headers"]["Precog-Session"], b["headers"]["Precog-Session"])
+        self.assertEqual(c.cassette(replay="acme/run-1", until=3, record="acme/fork")["headers"], {
+            "Precog-Key": "good", "Precog-Replay": "acme/run-1", "Precog-Session": "acme/fork",
+            "Precog-Replay-Until": "3",
+        })
+        with self.assertRaises(ValueError):
+            c.cassette(replay="acme/run-1", until=3)
+        with self.assertRaises(ValueError):
+            c.cassette()
+
+
 class Client(unittest.TestCase):
     def door(self, **opts):
         s = Fake(**opts)
@@ -145,6 +171,27 @@ class Client(unittest.TestCase):
         tail = c.tail("acme/s", c.read("acme/s").cursor)
         self.assertEqual([e.body for e in next(tail).events], [b"e2", b"e3"])
         tail.close()
+
+    # Why: a client asks for what happened since a time (`from_time`). A read and a tail
+    # start there, a tail whose connection drops goes on from its last page, not from the
+    # time again, and a time with a cursor is the caller's error. (The fake's time is an
+    # event's index.)
+    def test_a_read_and_a_tail_start_from_a_time_and_a_tail_resumes_from_its_page(self):
+        s, c = self.door(page_size=2)
+        for i in range(6):
+            c.append("acme/s", f"e{i}")
+        self.assertEqual([e.body for e in c.read("acme/s", from_time_us=3).events], [b"e3", b"e4"])
+        got = []
+        for page in c.tail("acme/s", from_time_us=3):
+            got += [e.body for e in page.events]
+            if len(got) == 2:
+                s.drop()
+            if len(got) == 3:
+                break
+        self.assertEqual(got, [b"e3", b"e4", b"e5"])
+        with self.assertRaises(PrecogError) as e:
+            c.read("acme/s", c.read("acme/s").cursor, from_time_us=3)
+        self.assertEqual(e.exception.status, 400)
 
     def test_streams_are_listed_and_deleted_and_usage_is_asked_for_a_period(self):
         s, c = self.door()

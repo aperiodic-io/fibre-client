@@ -131,15 +131,26 @@ export class Precog {
   /** An agent's journal of its tool calls in `stream`: claims it (fencing every replica
    *  before), reads what is recorded, and records each step's result once. */
   journal(stream: string): Promise<Journal>;
-  /** The events after `cursor` ('' or none: the start). No events: the stream ends here. */
-  read(stream: string, options?: { cursor?: string; maxBytes?: number }): Promise<Page>;
+  /** The events after `cursor` ('' or none: the start). No events: the stream ends here.
+   *  `fromTimeUs` (in place of `cursor`): from the first event stored at or after that time,
+   *  microseconds since 1970. */
+  read(stream: string, options?: { cursor?: string; fromTimeUs?: number; maxBytes?: number }): Promise<Page>;
   /** Follows the stream; connects again from its last position when the connection drops.
    *  Throws a refusal, and what trying again cannot change (no such host, a certificate it
    *  does not trust, an answer that does not parse). */
-  tail(stream: string, options?: { cursor?: string; signal?: AbortSignal }): AsyncGenerator<Page, void, void>;
+  tail(stream: string, options?: { cursor?: string; fromTimeUs?: number; signal?: AbortSignal }): AsyncGenerator<Page, void, void>;
   /** Deletes the stream: `deleted_below`, the epoch (a bigint, as `Event.epoch`) every
    *  writer log below which is deleted. Sent again only after 429. */
   delete(stream: string): Promise<{ deleted_below: bigint }>;
   list(options?: { prefix?: string; after?: string; limit?: number }): Promise<{ streams: string[]; more: boolean }>;
   usage(options?: { fromMs?: number; toMs?: number }): Promise<Usage>;
+  /** A cassette for an agent's model client (docs/PROXY.md): the proxy's base URL for
+   *  `upstream` and the headers for every call. `record`: the session recorded to. `replay`:
+   *  the recording that answers the calls, counted afresh for each cassette (a call it does
+   *  not hold is refused, 409). `until`: time travel, the first `until` calls from `replay`
+   *  and the rest live, all recorded in `record`. */
+  cassette(options: { upstream?: string; record?: string; replay?: string; until?: number }): {
+    baseURL: string;
+    headers: Record<string, string>;
+  };
 }
