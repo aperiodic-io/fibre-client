@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -199,6 +200,7 @@ type acceptor struct {
 	held    uint64
 	batches [][]byte
 	acked   []uint64
+	gone    []uint64
 	bad     []string
 }
 
@@ -223,6 +225,11 @@ func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 		var acked uint64
 		_ = json.Unmarshal(req["acked"], &acked) // (absent: 0, as serde's default)
 		a.acked = append(a.acked, acked)
+		var gone uint64
+		if json.Unmarshal(req["gone"], &gone) == nil {
+			a.gone = append(a.gone, gone)
+			a.held = max(a.held, gone)
+		}
 		if b, ok := req["batch"]; ok {
 			var bytes []byte
 			var nums []uint16 // (an array of numbers, not base64)
@@ -258,6 +265,43 @@ func (a *acceptor) last() (uint64, int) {
 		most = max(most, n)
 	}
 	return most, len(a.bad)
+}
+
+// Why: a node down while the others' retention took what it lacks can be brought up from no
+// node (the model's `CatchUp`), and a takeover that needs it never finishes: the owner tells it
+// where retention left the log at the node it fetches from (`Control::Own`'s `gone`), and sends
+// it the rest.
+func TestANodeBehindIsToldWhatTheSourcesRetentionTook(t *testing.T) {
+	batch := func(seq uint64) []byte {
+		b, err := encodeBatch(logID{"acme/s", ownerWriter, 1}, seq, []pending{{time: seq, payload: []byte("e")}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// held the log to 5, and retention took all below 3
+	trimmed := func(req map[string]json.RawMessage) (byte, []byte) {
+		if string(req["op"]) == `"fetch_log"` {
+			var out []byte
+			for _, b := range [][]byte{batch(3), batch(4)} {
+				out = binary.LittleEndian.AppendUint32(out, uint32(len(b)))
+				out = append(out, b...)
+			}
+			return kindBatches, out
+		}
+		return kindControlResp, []byte(`{"op":"copy","fence":2,"log":[[1,0]],"held":5}`)
+	}
+	behind := &acceptor{}
+	cl := ownedClient(t, fakeOwned(t, 3, trimmed), fakeOwned(t, 3, trimmed), fakeOwned(t, 3, behind.answer))
+	o, err := cl.Takeover(context.Background(), "acme/s", 2)
+	if err != nil || o.Len() != 5 {
+		t.Fatalf("%v", err)
+	}
+	behind.mu.Lock()
+	defer behind.mu.Unlock()
+	if behind.held != 5 || len(behind.bad) > 0 || !slices.Contains(behind.gone, 3) {
+		t.Fatalf("held %d, told gone %v, bad %v", behind.held, behind.gone, behind.bad)
+	}
 }
 
 // Why: the owner tells the nodes how much of its log it knows acknowledged (`Control::Own`'s

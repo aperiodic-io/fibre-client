@@ -238,7 +238,7 @@ impl Owner {
         };
         let b = Batch::encode(&log, seq, events)?;
         let end = seq + events.len() as u64;
-        let own = self.own(Some(b.to_vec()));
+        let own = self.own(Some(b.to_vec()), 0);
         // (until the outcome is known: an append dropped mid-flight may be on some nodes, and
         // other bytes at its number would be a second log of the epoch)
         self.poisoned = true;
@@ -302,7 +302,7 @@ impl Owner {
     /// request carries it too, but an owner that goes idle would otherwise leave its last
     /// append unread.
     fn tell(&self) {
-        let (mc, own) = (self.mc.clone(), self.own(None));
+        let (mc, own) = (self.mc.clone(), self.own(None, 0));
         let nodes: Vec<usize> = self.held.iter().map(|h| h.0).collect();
         tokio::spawn(async move {
             for n in nodes {
@@ -311,12 +311,13 @@ impl Owner {
         });
     }
 
-    fn own(&self, batch: Option<Vec<u8>>) -> Control {
+    fn own(&self, batch: Option<Vec<u8>>, gone: u64) -> Control {
         Control::Own {
             stream: self.stream.clone(),
             epoch: self.epoch,
             log: self.log.clone(),
             batch,
+            gone,
             acked: self.acked,
         }
     }
@@ -345,23 +346,37 @@ impl Owner {
     /// it, from node `from`: how far it then holds the log.
     async fn sync(&mut self, i: usize, from: usize) -> Result<u64> {
         let node = self.held[i].0;
-        let (_, mut held, r) = self.ask(node, &self.own(None)).await?;
+        let (_, mut held, r) = self.ask(node, &self.own(None, 0)).await?;
         if let Some(r) = r {
             return Err(r.into());
         }
         while held < self.len {
             let got = self.fetch(from, held, 1 << 20).await?;
-            anyhow::ensure!(!got.is_empty(), "node {from} holds nothing at {held}");
-            for b in got {
+            // what node `from` lacks from `held` on (of the run, or up to the first batch it
+            // has) went with its retention, as it holds the log past it: gone at the node
+            // too (model `skip_trimmed`; else a node down while the others' retention ran is
+            // never brought up)
+            let first = got
+                .first()
+                .map_or(run_of(&self.log, held).1, |b| b.id.first_seq);
+            // (each request with the end the node then holds the log to)
+            let gone = first.min(self.len);
+            let sends: Vec<(Control, u64)> = match first > held {
+                true => vec![(self.own(None, gone), gone)],
+                false => (got.iter())
+                    .map(|b| (self.own(Some(b.bytes.to_vec()), 0), b.end_seq()))
+                    .collect(),
+            };
+            for (c, end) in sends {
                 // (one it holds past a gap: the append that found it behind sent it)
-                if b.end_seq() <= held {
+                if end <= held {
                     continue;
                 }
-                let (_, h, r) = self.ask(node, &self.own(Some(b.bytes.to_vec()))).await?;
+                let (_, h, r) = self.ask(node, &c).await?;
                 if let Some(r) = r {
                     return Err(r.into());
                 }
-                anyhow::ensure!(h > held, "node {node} took nothing at {held}");
+                anyhow::ensure!(h >= end, "node {node} took nothing at {held}");
                 held = h;
             }
         }

@@ -1342,6 +1342,12 @@ pub enum Control {
         /// bytes on the wire come to matter
         #[serde(default)]
         batch: Option<Vec<u8>>,
+        /// Where retention left the log at the node the owner fetches from (F1-2; 0: it
+        /// fetched nothing it lacked): what this node lacks of the log below it went there,
+        /// and is gone here too, held as retention's (`Store::gone_below`; model
+        /// `skip_trimmed`).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        gone: u64,
         /// How much of `log` the owner knows acknowledged (its length: every sequence number
         /// below it): the node serves readers that far and no further (F1-1, model rule
         /// `reads_committed`). 0 from an owner of a release before it: nothing is read yet.
@@ -1369,6 +1375,11 @@ impl Control {
 /// The writer of an owned stream's logs: one log a owner epoch, `(stream, OWNER, epoch)`,
 /// whose sequence numbers are the stream's. Only `Control::Own` writes them.
 pub const OWNER: &str = "__owner";
+
+/// `Control::Own`'s `gone` when it says nothing (0), left out of the JSON as Go's `omitempty`.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// Why a node refused an owner (`Control::Promise`, `Control::Own`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1978,6 +1989,27 @@ mod tests {
 mod props {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        /// Why: every request of an owner carries `Control::Own`, and `gone` says something
+        /// only on a catch-up past a source's retention: left out when 0 (as the Go SDK's
+        /// `omitempty`), and read back as it was either way.
+        #[test]
+        fn an_own_says_gone_only_when_it_is_not_0(gone in prop_oneof![Just(0u64), any::<u64>()]) {
+            let c = Control::Own {
+                stream: "s".into(),
+                epoch: 1,
+                log: vec![(1, 0)],
+                batch: None,
+                acked: 0,
+                gone,
+            };
+            let json = serde_json::to_string(&c).unwrap();
+            prop_assert_eq!(json.contains("gone"), gone != 0);
+            let back = serde_json::to_string(&serde_json::from_str::<Control>(&json).unwrap());
+            prop_assert_eq!(back.unwrap(), json);
+        }
+    }
 
     /// Why: a node serves both deletes by one path (`Node::delete_as`), fenced only for an
     /// owner's: whatever the stream and epoch, a delete says its stream and fence as sent,

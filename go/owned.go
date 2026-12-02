@@ -357,6 +357,7 @@ type ownReq struct {
 	Log    [][2]uint64 `json:"log,omitempty"`
 	Batch  numbers     `json:"batch,omitempty"`
 	Acked  uint64      `json:"acked,omitempty"` // (#468; serde's default 0 when absent)
+	Gone   uint64      `json:"gone,omitempty"`
 }
 
 // numbers is bytes as serde's Vec<u8>: an array of numbers.
@@ -506,8 +507,28 @@ func (o *Owner) sync(ctx context.Context, i, from int) (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(got) == 0 {
-			return 0, fmt.Errorf("precog: node %d holds nothing at %d", from, held)
+		// what node from lacks from held on (of the run, or up to the first batch it has)
+		// went with its retention, as it holds the log past it: gone at node i too (model
+		// `skip_trimmed`; else a node down while the others' retention ran is never brought up)
+		_, first := fetchBound(o.log, o.len, held)
+		if len(got) > 0 {
+			first = got[0].first
+		}
+		if first > held {
+			req := ownReq{Op: "own", Stream: o.stream, Epoch: o.epoch, Log: o.log, Acked: o.acked, Gone: first}
+			body, _ := json.Marshal(req)
+			r, err := o.cl.ask(ctx, i, body)
+			if err != nil {
+				return 0, err
+			}
+			if r.Refused != nil {
+				return 0, r.Refused
+			}
+			if r.Held < first {
+				return 0, fmt.Errorf("precog: node %d took nothing at %d", i, held)
+			}
+			held = r.Held
+			continue
 		}
 		for _, b := range got {
 			// (one it holds past a gap: the append that found it behind sent it)
