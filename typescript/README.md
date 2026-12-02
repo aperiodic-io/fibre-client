@@ -114,6 +114,18 @@ Limits, each with its way up:
   one, never two). Start a stream from one place (the POST).
 - A producer keeps a second tail of its own stream open, for the stop event.
 
+## AG-UI threads
+
+A Precog gateway keeps an agent's [AG-UI](https://docs.ag-ui.com) events in a thread
+(`POST /v1/agui/threads/{thread}/events`) and replays them to any device as AG-UI's
+server-sent events, from the start or an offset, live, resuming by `Last-Event-ID`. A device
+steers the running agent by posting input (user messages, `resume` for interrupts) to
+`/v1/agui/threads/{thread}/input`, which the agent follows the same way.
+[`examples/agui/thread.ts`](examples/agui/thread.ts) is the device's side as an
+`@ag-ui/client` agent: `connectAgent()` replays and follows the thread (its `messages` and
+`state` rebuilt as AG-UI's own agents do), and `runAgent()` posts the new user messages and
+`resume` as input.
+
 ## Cassettes: record once, replay in CI
 
 `precog.cassette({ record })`, `cassette({ replay })` and `cassette({ replay, until, record })`
