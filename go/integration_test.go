@@ -22,14 +22,20 @@ import (
 type cluster struct {
 	addrs    []string
 	token    string
-	procs    map[int]*exec.Cmd
+	procs    map[int]*node
 	bin, dir string
+}
+
+// node is a running precog-node, and closed once it exited (its one Wait).
+type node struct {
+	cmd    *exec.Cmd
+	exited chan struct{}
 }
 
 func (c *cluster) kill(i int) {
 	if p := c.procs[i]; p != nil {
-		_ = p.Process.Kill()
-		_ = p.Wait()
+		_ = p.cmd.Process.Kill()
+		<-p.exited
 		delete(c.procs, i)
 	}
 }
@@ -92,7 +98,7 @@ func startCluster(t *testing.T, up ...int) *cluster {
 	if err := json.Unmarshal(b, &cf); err != nil {
 		t.Fatal(err)
 	}
-	c := &cluster{addrs: cf.Nodes, token: cf.Token, procs: map[int]*exec.Cmd{}, bin: bin, dir: dir}
+	c := &cluster{addrs: cf.Nodes, token: cf.Token, procs: map[int]*node{}, bin: bin, dir: dir}
 	t.Cleanup(func() {
 		for i := range c.procs {
 			c.kill(i)
@@ -104,7 +110,9 @@ func startCluster(t *testing.T, up ...int) *cluster {
 	return c
 }
 
-// start starts node i (its config edited by `edit`, if given) and waits until it listens.
+// start starts node i (its config edited by `edit`, if given) and waits until it listens, or
+// fails at once if it exits first. No fixed bound: a loaded runner has taken over 10 s to open
+// a node (CI's "node 1 not listening"), and a node that cannot start exits with why.
 func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	path := filepath.Join(c.dir, fmt.Sprintf("node-%d.json", i))
 	var cfg map[string]any
@@ -128,19 +136,22 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	c.procs[i] = cmd
+	n := &node{cmd: cmd, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(n.exited) }()
+	c.procs[i] = n
 	addr := strings.TrimPrefix(c.addrs[i], "tcp://")
-	deadline := time.Now().Add(10 * time.Second)
 	for {
 		conn, err := net.Dial("tcp", addr)
 		if err == nil {
 			conn.Close()
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node %d not listening: %v", i, err)
+		select {
+		case <-n.exited:
+			out, _ := os.ReadFile(log.Name())
+			t.Fatalf("node %d exited before it listened (%v): %s", i, cmd.ProcessState, out)
+		case <-time.After(20 * time.Millisecond):
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 

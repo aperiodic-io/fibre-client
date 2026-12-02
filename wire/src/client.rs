@@ -542,7 +542,9 @@ impl MeshClient {
         loop {
             let now = crate::clock::now();
             let stop = refused.is_some() || old.is_some();
-            if !stop && (flying.is_empty() || hedge.is_some_and(|t| now >= t)) {
+            if stop {
+                hedge = None; // (the attempts in flight are waited for: no deadline to spin on)
+            } else if flying.is_empty() || hedge.is_some_and(|t| now >= t) {
                 hedge = None;
                 // the next node not passed over and not sent it yet: a hedge's of `nodes`
                 let pool = match flying.is_empty() {
@@ -1407,13 +1409,18 @@ mod props {
     /// and no node answering is an outcome unknown. An ack behind nodes that do not answer
     /// comes by hedges, not a timeout each: there, a node that does not answer is given an
     /// hour, so only a hedge reaches the node that acks (a wall-clock bound failed on a CI
-    /// runner that stalled past the timeout, #423's test (1)). (Each node that answers does
-    /// so well within `hedge_after`: a slower one is hedged, and the next one's answer may
-    /// come first.)
+    /// runner that stalled past the timeout, #423's test (1)). Each node that answers does so
+    /// within `hedge_after` (a slower one is hedged, and the next one's answer may come first):
+    /// the runtime's clock is paused, and moves only while nothing can run, so a runner that
+    /// stalls the test past `hedge_after` does not hedge an answer on its way (CI did).
     #[test]
     fn a_hedged_append_settles_as_the_nodes_tried_in_turn_say() {
         use Answer::*;
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
         rt.block_on(async {
             let (t, hedge) = (Duration::from_secs(4), Duration::from_millis(400));
             let mut cases = vec![];
@@ -1460,6 +1467,38 @@ mod props {
             });
             futures::future::join_all(run).await;
         });
+    }
+
+    /// Why: an append that was refused while a hedged attempt is still in flight waits for
+    /// that attempt, and does not spin on the hedge's deadline, gone by then: that spun a
+    /// core for the attempt's timeout, and an append's runtime with it (CI's hedged-append
+    /// test, its answers starved past `hedge_after`; on a paused clock, which then never
+    /// moves, it never ends). Polled more than a few times, it is spinning.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_refused_while_an_attempt_is_in_flight_waits_without_spinning() {
+        let nodes = vec![
+            answering(Answer::Silent, Duration::ZERO).await,
+            answering(Answer::Conflicts, Duration::ZERO).await,
+        ];
+        let mut client = MeshClient::new(nodes, String::new()).unwrap();
+        let c = Arc::get_mut(&mut client).unwrap();
+        (c.rpc_timeout, c.hedge_after) = (Duration::from_secs(4), Duration::from_millis(10));
+        for i in 0..2 {
+            client.link(i).await.unwrap();
+        }
+        let b = batch(0, 0, 1).bytes;
+        let mut append = std::pin::pin!(client.append(0, &b, 1));
+        let mut polls = 0;
+        let r = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls > 100 {
+                return std::task::Poll::Ready(None);
+            }
+            append.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        let e = r.expect("polled 100 times: spinning").unwrap_err();
+        assert!(e.to_string().contains("outcome unknown"), "{e:#}");
     }
 
     /// Why: the appends sent to a node while its first dial hangs (frozen: the backlog takes

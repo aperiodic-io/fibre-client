@@ -248,13 +248,16 @@ func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 	return kindControlResp, out
 }
 
+// last is the most the node was told acknowledged, as a node keeps it (`Copy::mark`, the
+// greatest): each append's tell goes out on its own, and an earlier one can come last.
 func (a *acceptor) last() (uint64, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.acked) == 0 {
-		return 0, len(a.bad)
+	most := uint64(0)
+	for _, n := range a.acked {
+		most = max(most, n)
 	}
-	return a.acked[len(a.acked)-1], len(a.bad)
+	return most, len(a.bad)
 }
 
 // Why: the owner tells the nodes how much of its log it knows acknowledged (`Control::Own`'s
