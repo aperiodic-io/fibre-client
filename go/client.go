@@ -1143,6 +1143,49 @@ func (p *Producer) Sync(ctx context.Context) error {
 func (p *Producer) waitOldest(ctx context.Context) error {
 	select {
 	case err := <-p.inFlight[0].ack:
+		return p.finishOldest(err)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Reap takes the outcomes of the batches in flight that have arrived, oldest first, without
+// waiting: the number of batches finished, and the first error among them (a batch refused
+// starts a new epoch, one whose outcome is unknown is sent again at the next Flush, as after
+// Flush and Sync). Flush reports a batch only when it needs its slot and Sync waits for all
+// of them; Reap lets a caller learn of each ack as soon as it is there.
+func (p *Producer) Reap() (int, error) {
+	n := 0
+	var first error
+	for len(p.inFlight) > 0 {
+		select {
+		case err := <-p.inFlight[0].ack:
+			n++
+			if err := p.finishOldest(err); err != nil && first == nil {
+				first = err
+			}
+		default:
+			return n, first
+		}
+	}
+	return n, first
+}
+
+// Oldest is the channel the oldest batch in flight reports its outcome on, or nil when none
+// is: wait on it with other channels, then hand what it gave to Reaped.
+func (p *Producer) Oldest() <-chan error {
+	if len(p.inFlight) == 0 {
+		return nil
+	}
+	return p.inFlight[0].ack
+}
+
+// Reaped finishes the oldest batch in flight with the outcome received from Oldest.
+func (p *Producer) Reaped(err error) error { return p.finishOldest(err) }
+
+// finishOldest retires the oldest batch in flight with its outcome.
+func (p *Producer) finishOldest(err error) error {
+	{
 		// (its ids are in flight no longer, whatever became of it)
 		f := p.inFlight[0]
 		for _, id := range f.ids {
@@ -1162,8 +1205,6 @@ func (p *Producer) waitOldest(ctx context.Context) error {
 			p.unsent = append(p.unsent, f)
 		}
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	}
 }
 
