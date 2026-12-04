@@ -36,7 +36,7 @@
   "responses": {
     "committed": "{\"op\":\"committed\"}",
     "cursor": "{\"op\":\"cursor\",\"cursor\":[[\"producer-a\",7,3],[\"b\",1,0]]}",
-    "latest": "{\"op\":\"latest\",\"entries\":[[[107,49],[118,255]]]}",
+    "latest": "{\"op\":\"latest\",\"entries\":[[[107,49],[118,255]]],\"order\":[[18446744073709551615,\"w \",7,3]],\"floor\":9}",
     "no_cursor": "{\"op\":\"cursor\",\"cursor\":null}"
   },
   "xxh3": [

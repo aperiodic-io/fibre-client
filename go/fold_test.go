@@ -1,4 +1,4 @@
-package precog
+package fiber
 
 import (
 	"context"
@@ -27,7 +27,7 @@ func TestAFoldNamesAnOlderEpochItNeverReadAtItsStart(t *testing.T) {
 	}
 }
 
-// Why: a fold drops what a cursor says of a writer's older epochs (spec/cursor/CursorBound.tla,
+// Why: a fold drops what a cursor says of a writer's older epochs (the CursorBound model in crates/models/src/cursor.rs,
 // Fold), so it must change where the cursor reads a log only to "nowhere", and only for an epoch
 // below the one every node fences below, that the cursor stood at the end of on every node. And
 // it must fold what it may: of a writer it folded, nothing it names under its mark is at its
@@ -166,7 +166,7 @@ func TestAFoldIsTriedAgainNearAndOverTheCap(t *testing.T) {
 
 // Why: a node drops the copy of a dedup id that reaches it second, and batches in flight reach
 // it in any order: a batch that repeated an id of one in flight could overtake it, and the
-// later copy be the one kept, out of the order sent (spec/client/Retry.tla's counterexample).
+// later copy be the one kept, out of the order sent (the Retry model's counterexample, crates/models/src/client.rs).
 // It waits for the batches in flight, as the Rust producer does; another id does not wait.
 func TestABatchThatRepeatsADedupIdInFlightWaitsForIt(t *testing.T) {
 	cl, err := Connect([]string{"tcp://127.0.0.1:1"}, "tok")
@@ -213,8 +213,8 @@ func leU64(b []byte) uint64 {
 // (crates/client's forget tests, ported)
 
 // Why: a writer that never comes back is never fenced, so its log stayed named for good and
-// the cursor passed the cap (precog#234). Once retention took all of it on every node, by a
-// round of answers per node and one more in a row (spec/cursor/CursorBound.tla, Forget), it
+// the cursor passed the cap. Once retention took all of it on every node, by a
+// round of answers per node and one more in a row (the CursorBound model in crates/models/src/cursor.rs, Forget), it
 // is dropped; a node that never held it holds nothing of it. On one node's word, or fewer
 // rounds, or a batch still held, it is not.
 func TestALogRetentionTookEverywhereIsForgottenByARoundPerNodeAndOne(t *testing.T) {
@@ -380,7 +380,7 @@ func TestAskingWhatIsGoneOfALongCursorIsNotQuadratic(t *testing.T) {
 // reader's cursor stays over that while retention has not taken enough of them on every node
 // (more writers live than the cap, a node behind or down: the cursor-writers scenario's "a
 // cursor names at most 4096 writer logs: 4160"). Such a read is never sent
-// (spec/cursor/CursorBound.tla, Hold): the poll gets nothing till a fold takes it under. Here
+// (the CursorBound model in crates/models/src/cursor.rs, Hold): the poll gets nothing till a fold takes it under. Here
 // the node does not answer, and the fold is not due: a poll that tried the read would fail.
 func TestACursorOverTheCapIsHeldNotSent(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")

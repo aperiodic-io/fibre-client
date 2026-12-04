@@ -5,7 +5,7 @@
 
 use crate::proto::{Frame, Kind, MAX_FRAME_BYTES};
 use anyhow::{Result, anyhow, bail, ensure};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 /// 16 MiB batch, read, checked and synced, gets 4 s more. Not its answer's, whose size is not
 /// known before it comes (`Node::peer_raw`). Nodes, clients and the gateway all use it, so a
 /// caller does not give up on a large append the node is still within its time for; a
-/// `Duration::MAX` base stays `MAX`. ponytail: one floor rate for every link; measured per link
+/// `Duration::MAX` base stays `MAX`. Limitation: one floor rate for every link; measured per link
 /// if a slower one shows.
 pub fn deadline(base: Duration, bytes: usize) -> Duration {
     base.saturating_add(Duration::from_micros(bytes as u64 / 4))
@@ -88,7 +88,7 @@ pub const BODY_WAIT: Duration = Duration::from_secs(30);
 /// `read_frame`, the frame's bytes admitted to `meter` before its body is read, with the
 /// permit that holds them: a sender's frames take room in the shared budget before they take
 /// memory, so the connections that send bodies hold no more than the budget between them
-/// (precog#206; what a connection's buffer reads ahead of a frame's length is at most a
+/// (what a connection's buffer reads ahead of a frame's length is at most a
 /// read's 64 KiB). The body must arrive within `deadline(BODY_WAIT, len)` of its admission:
 /// room admitted is not held by a sender that trickles. `Ok(None)` on clean EOF at a frame
 /// boundary.
@@ -140,7 +140,7 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(limit: usize) -> Meter {
-        // ponytail: a permit a byte, so at most 4 GiB a meter; a coarser unit if one needs more
+        // Limitation: a permit a byte, so at most 4 GiB a meter; a coarser unit if one needs more
         let limit = limit.clamp(1, u32::MAX as usize) as u32;
         Meter {
             room: Arc::new(Semaphore::new(limit as usize)),
@@ -167,6 +167,11 @@ impl Meter {
             let release: usize = lens.into_iter().map(|n| m.cost(n) as usize).sum();
             m.room.add_permits(release);
         }
+    }
+
+    /// What one request may hold of the budget (`admit`): all of it.
+    pub fn limit(&self) -> usize {
+        self.limit as usize
     }
 
     /// The bytes admitted and not yet released.
@@ -248,13 +253,19 @@ pub async fn write_loop_metered<W: AsyncWrite + Unpin>(
     r
 }
 
-fn encode_header(f: &Frame) -> [u8; 13] {
+/// A frame's header; a frame longer than a reader takes (`MAX_FRAME_BYTES`) is an error, never
+/// a length that wraps (the reader would take its body for frames).
+fn encode_header(f: &Frame) -> Result<[u8; 13]> {
+    let len = 1 + 8 + f.body.len();
+    ensure!(
+        frame_len_ok(len, MAX_FRAME_BYTES),
+        "a frame of {len} bytes to write"
+    );
     let mut h = [0u8; 13];
-    let len = (1 + 8 + f.body.len()) as u32;
-    h[0..4].copy_from_slice(&len.to_le_bytes());
+    h[0..4].copy_from_slice(&(len as u32).to_le_bytes());
     h[4] = f.kind as u8;
     h[5..13].copy_from_slice(&f.req_id.to_le_bytes());
-    h
+    Ok(h)
 }
 
 async fn write_all_vectored<W: AsyncWrite + Unpin>(
@@ -317,7 +328,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
             }
             hdrs.clear();
             for f in &batch {
-                hdrs.push(encode_header(f));
+                hdrs.push(encode_header(f)?);
             }
             let mut bufs: Vec<&[u8]> = Vec::with_capacity(batch.len() * 2);
             for (f, h) in batch.iter().zip(&hdrs) {
@@ -337,12 +348,14 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     let mut sizes = vec![];
     while let Some(f) = rx.recv().await {
         sizes.push(f.body.len());
-        f.encode_into(&mut out);
+        out.put_slice(&encode_header(&f)?);
+        out.put_slice(&f.body);
         while out.len() < 4 * 1024 * 1024 {
             match rx.try_recv() {
                 Ok(f) => {
                     sizes.push(f.body.len());
-                    f.encode_into(&mut out)
+                    out.put_slice(&encode_header(&f)?);
+                    out.put_slice(&f.body);
                 }
                 Err(_) => break,
             }
@@ -499,12 +512,14 @@ impl RpcClient {
         body: bytes::Bytes,
         buffer: usize,
     ) -> Result<(u64, mpsc::Receiver<Frame>)> {
-        if self.is_closed() {
-            bail!("connection closed");
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(buffer);
         self.subs.lock().insert(id, tx);
+        // (registered, then checked: a reader that ends after this lets go of it)
+        if self.is_closed() {
+            self.subs.lock().remove(&id);
+            bail!("connection closed");
+        }
         self.again(Frame::new(kind, id, body)).await?;
         Ok((id, rx))
     }
@@ -530,12 +545,15 @@ impl RpcClient {
     /// A request and its answer as the node sent it, `Kind::Error` included (a node that
     /// passes the answer on does not read it): an error here is the connection's.
     pub async fn raw(&self, kind: Kind, body: bytes::Bytes, timeout: Duration) -> Result<Frame> {
-        if self.is_closed() {
-            bail!("connection closed");
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(id, tx);
+        // (registered, then checked: the reader marks the connection closed before it lets go
+        // of those waiting, so one that ends after this check drops this one too)
+        if self.is_closed() {
+            self.pending.lock().remove(&id);
+            bail!("connection closed");
+        }
         let res = tokio::time::timeout(timeout, async {
             self.tx
                 .send(Frame::new(kind, id, body))
@@ -585,7 +603,7 @@ mod props {
     /// Why: the shared budget (`Meter`) is what bounds the memory a node gives to requests
     /// across its connections. A frame's body was read into its connection's buffer before
     /// it asked the budget for room, so a sender's connections each held a frame's bytes the
-    /// budget did not count (precog#206). A frame now waits for room before a byte of its
+    /// budget did not count. A frame now waits for room before a byte of its
     /// body is reserved: with the budget held, its connection's buffer stays at a read's
     /// size; with room, the frame comes whole with the permit that holds it.
     #[tokio::test]
@@ -647,7 +665,7 @@ mod props {
 
     /// Why: senders that stall inside their bodies held the whole budget until their
     /// deadline, and a small request behind them (a status, a read) waited as long: the node
-    /// did not answer (precog#206's scenario). Bodies on their way hold half the budget at
+    /// did not answer (an earlier change's scenario). Bodies on their way hold half the budget at
     /// most; a small frame finds room in the rest.
     #[tokio::test]
     async fn model_admitted_stalled_bodies_leave_half_the_budget_to_small_frames() {
@@ -849,6 +867,41 @@ mod props {
         let mut w = Writes(vec![]);
         write_frames(&mut w, rx, &None).await.unwrap();
         assert_eq!(w.0, [4 << 20, 1 << 20]);
+    }
+
+    /// Why: a frame's length is a u32 on the wire and a reader takes at most
+    /// `MAX_FRAME_BYTES`. One longer is not written, on either way out: cast, its length
+    /// would wrap past 4 GiB and the reader would take its body's bytes for frames (whoever
+    /// put them there would speak for the node); within u32 the reader closes the
+    /// connection on it anyway. The writer fails and the connection closes instead.
+    #[tokio::test]
+    async fn a_frame_over_the_limit_is_never_written() {
+        let big = bytes::Bytes::from(vec![0; MAX_FRAME_BYTES - 9 + 1]);
+        for vectored in [false, true] {
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Frame::new(Kind::Push, 1, big.clone()))
+                .await
+                .unwrap();
+            drop(tx);
+            let (r, written) = match vectored {
+                true => {
+                    let mut w = VectoredWrites(vec![]);
+                    (write_frames(&mut w, rx, &None).await, w.0.len())
+                }
+                false => {
+                    let mut w = Writes(vec![]);
+                    (write_frames(&mut w, rx, &None).await, w.0.len())
+                }
+            };
+            assert!(r.is_err(), "vectored {vectored}");
+            assert_eq!(written, 0, "vectored {vectored}");
+        }
+        // (the largest frame a reader takes is written)
+        let (tx, rx) = mpsc::channel(8);
+        let most = bytes::Bytes::from(vec![0; MAX_FRAME_BYTES - 9]);
+        tx.send(Frame::new(Kind::Push, 1, most)).await.unwrap();
+        drop(tx);
+        write_frames(&mut Writes(vec![]), rx, &None).await.unwrap();
     }
 
     struct VectoredWrites(Vec<(usize, usize)>);
@@ -1089,6 +1142,17 @@ mod props {
             }
         }
 
+        /// Why: what one request may hold (`Meter::limit`) is the budget a meter was made with,
+        /// at least 1 and at most `u32::MAX`: a door takes a body's room by it (`Http::body`),
+        /// and a limit of 0 would let no body take any.
+        #[test]
+        fn a_meter_s_limit_is_its_budget_within_what_it_counts(n in any::<u64>()) {
+            let n = n as usize;
+            prop_assert_eq!(Meter::new(n).limit(), n.clamp(1, u32::MAX as usize));
+            prop_assert_eq!(Meter::new(0).limit(), 1);
+            prop_assert_eq!(Meter::new(usize::MAX).limit(), u32::MAX as usize);
+        }
+
         /// Why: a meter is what stands between a sender and the node's memory. If it ever
         /// admits more than its limit the node grows; if it admits less than fits, or loses
         /// room when a permit is given back, senders stall for good.
@@ -1325,6 +1389,52 @@ mod props {
             if has_multi_slice {
                 prop_assert!(vectored_calls > 0);
             }
+        }
+    }
+
+    /// Why: a request or a feed begun as its connection's reader ends is told the connection
+    /// closed. One registered just after the reader let go of those waiting was neither
+    /// answered nor dropped: a request waited out its timeout (an append on a connection its
+    /// node closed, as `client::model_append_many`'s `Fault::Close` does, but with another
+    /// frame on its way) and a feed for ever. The reader ends on the runtime's thread while
+    /// this one asks, at every offset the spin gives; once it has ended, neither is waiting.
+    #[test]
+    fn model_a_request_begun_as_its_connection_closes_is_not_left_waiting() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt = rt.enter();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for i in 0..20_000u32 {
+            let (ours, theirs) = tokio::io::duplex(1024);
+            let (r, w) = tokio::io::split(ours);
+            let c = RpcClient::start(Box::new(r), Box::new(w));
+            rt.spawn(async move { drop(theirs) });
+            (0..i % 64).for_each(|_| std::hint::spin_loop());
+            let hour = Duration::from_secs(3600);
+            let mut ask = std::pin::pin!(c.raw(Kind::Control, bytes::Bytes::new(), hour));
+            let asked = ask.as_mut().poll(&mut cx);
+            let feed = c.feed(Kind::Subscribe, bytes::Bytes::new(), 1);
+            let fed = std::pin::pin!(feed).poll(&mut cx);
+            while !c.tasks[1].is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(
+                asked.is_ready() || ask.poll(&mut cx).is_ready(),
+                "request left waiting, {i}"
+            );
+            if let Poll::Ready(Ok((_, mut rx))) = fed {
+                let r = rx.try_recv();
+                assert!(
+                    matches!(r, Err(mpsc::error::TryRecvError::Disconnected)),
+                    "feed left open, {i}"
+                );
+            }
+            // (one told the connection closed takes itself back out: nothing stays registered)
+            assert!(c.pending.lock().is_empty(), "request left registered, {i}");
+            assert!(c.subs.lock().is_empty(), "feed left registered, {i}");
         }
     }
 }

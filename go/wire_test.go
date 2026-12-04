@@ -1,4 +1,4 @@
-package precog
+package fiber
 
 import (
 	"bytes"
@@ -15,7 +15,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// golden is testdata/golden.json, written by precog's crates/cluster/tests/go_fixtures.rs from the Rust
+// golden is testdata/golden.json, written by fiber's crates/cluster/tests/go_fixtures.rs from the Rust
 // encoders: the Go client must produce and accept exactly these bytes.
 type golden struct {
 	PCB2        string            `json:"pcb2"`
@@ -247,6 +247,12 @@ func TestFramesAndControlJSONMatchRust(t *testing.T) {
 	if es := r.entries(); len(es) != 1 || string(es[0].Key) != "k1" || !bytes.Equal(es[0].Value, []byte("v\xff")) {
 		t.Errorf("latest: %+v", es)
 	}
+	if o := r.Order; len(o) != 1 || o[0] != (latestOrder{^uint64(0), "w\u2028", 7, 3}) {
+		t.Errorf("latest's order: %+v", o)
+	}
+	if r.Floor != 9 {
+		t.Errorf("latest's floor: %d", r.Floor)
+	}
 }
 
 // pcb2 builds a PCB2 batch of one event whose stated payload length is n, of the bytes given,
@@ -271,7 +277,7 @@ func pcb2(first uint64, count uint32, n uint32, payload []byte) []byte {
 
 // Why: a batch from a node is bounded by its frame, but a length inside it is the sender's
 // claim. A truncated field allocated a zero buffer of the claimed size, up to 4 GiB, before
-// the batch was refused (precog#206): a hostile or broken node could exhaust a client. And a
+// the batch was refused: a hostile or broken node could exhaust a client. And a
 // batch whose sequences overflow is refused, as Rust refuses it.
 func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 	if _, err := parseBatch(pcb2(5, 1, 3, []byte("abc"))); err != nil {
@@ -291,31 +297,6 @@ func TestAClaimedLengthPastTheBatchIsRefusedWithoutAllocatingIt(t *testing.T) {
 	}
 	if _, err := parseBatch(pcb2(^uint64(0), 2, 3, []byte("abc"))); err == nil {
 		t.Fatal("sequences past 2^64 were taken")
-	}
-}
-
-// A standby names its events by their DedupDigest, as the node's index does (precog's
-// proto::dedup_digest); its shadow and the node's want are the Rust layouts, and a damaged want
-// is refused.
-func TestShadowsAndWantsMatchRust(t *testing.T) {
-	if got := DedupDigest("feed", []byte("event-1")); got != 3676864842400695604 {
-		t.Errorf("DedupDigest(feed, event-1) = %d, Rust says 3676864842400695604", got)
-	}
-	want := []byte{4, 0, 'f', 'e', 'e', 'd', 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0}
-	if got := encodeShadow("feed", []uint64{7, 9}); !bytes.Equal(got, want) {
-		t.Errorf("encodeShadow = %v", got)
-	}
-	hs, err := decodeWant(want[6:])
-	if err != nil || len(hs) != 2 || hs[0] != 7 || hs[1] != 9 {
-		t.Errorf("decodeWant = %v %v", hs, err)
-	}
-	if hs, err := decodeWant(nil); err != nil || len(hs) != 0 {
-		t.Errorf("an empty want wants nothing: %v %v", hs, err)
-	}
-	for _, bad := range [][]byte{want[6:13], make([]byte, 8*(maxShadow+1))} {
-		if _, err := decodeWant(bad); err == nil {
-			t.Errorf("a want of %d bytes taken", len(bad))
-		}
 	}
 }
 

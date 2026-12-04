@@ -1,4 +1,4 @@
-//! Which nodes hold a stream (spec/mesh/Placement.tla): a cluster may have more nodes than a
+//! Which nodes hold a stream (the Placement model in crates/models/src/mesh_b.rs): a cluster may have more nodes than a
 //! stream has copies. Every node computes the same answer from the node list and the stream's
 //! name alone, so nothing is stored or agreed on per stream.
 

@@ -23,7 +23,7 @@ pub fn epoch_nanos() -> u64 {
 #[cfg(test)]
 mod props {
     /// Why: a producer's or an owner's epoch is the wall clock in nanoseconds, so one made
-    /// later fences off one made before it (spec/cursor/CursorBound.tla, Fence). An epoch of 0
+    /// later fences off one made before it (the CursorBound model in crates/models/src/cursor.rs, Fence). An epoch of 0
     /// or one that went back would let an older producer's batches in again.
     #[test]
     fn an_epoch_is_the_wall_clock_and_a_later_one_is_not_below_it() {

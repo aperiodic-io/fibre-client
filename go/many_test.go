@@ -1,4 +1,4 @@
-package precog
+package fiber
 
 import (
 	"bufio"
@@ -239,11 +239,11 @@ func TestEachAppendOfAFailedFrameIsRetried(t *testing.T) {
 }
 
 func TestANodeWhoseHelloSaysAnOlderProtocolIsRefusedNamingIt(t *testing.T) {
-	// Why: a node whose hello says a protocol below this client's (none: a release before
-	// AppendMany, which no release kept since is) closes the connection on a frame of appends
-	// or a shadow, failing every request on it. The client refuses it at the hello, naming the
-	// protocol it said and the one it speaks, and sends it nothing.
-	for old := uint32(0); old < peerProtocol; old++ {
+	// Why: a node whose hello says a protocol below the oldest this client takes (none: a
+	// release before AppendMany, which no release kept since is) closes the connection on a
+	// frame of appends, failing every request on it. The client refuses it at the hello, naming
+	// the protocol it said and the one it speaks, and sends it nothing.
+	for old := uint32(0); old < oldestPeerProtocol; old++ {
 		n := &fakeNode{protocol: old, alone: map[string]int{}}
 		a := n.serve(t)
 		cl, _ := Connect([]string{a}, "t")
@@ -271,5 +271,23 @@ func TestAnOlderNodesRefusalAnswersAnAppendOnlyWhenNothingElseMayHaveStoredIt(t 
 	cl.Close()
 	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || !strings.Contains(err.Error(), "peer protocol 0") {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Why: a node reads a frame whole, up to maxFrameBytes, and refuses one of more than
+// maxPartsPerFrame appends (a frame of tiny parts held millions of tasks and an answer past what
+// a frame holds). The next frame takes as many as fit, of both, and at least one.
+func TestAFrameTakesAsManyAppendsAsFitAndNoMoreThanMaxPartsPerFrame(t *testing.T) {
+	tiny := make([]waiter, maxPartsPerFrame+2)
+	for i := range tiny {
+		tiny[i].body = []byte{1}
+	}
+	if n := frameOf(tiny); n != maxPartsPerFrame {
+		t.Fatalf("%d tiny appends in a frame, want %d", n, maxPartsPerFrame)
+	}
+	half := maxFrameBytes / 2
+	big := []waiter{{body: make([]byte, half)}, {body: make([]byte, half)}}
+	if n := frameOf(big); n != 1 {
+		t.Fatalf("%d appends of half a frame each in one, want 1", n)
 	}
 }

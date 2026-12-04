@@ -1,5 +1,5 @@
-// Package precog is a Go client for Precog's native protocol, mirroring the Rust SDK
-// (precog's crates/client):
+// Package fiber is a Go client for Fiber's native protocol, mirroring the Rust SDK
+// (fiber's crates/client):
 //
 //   - Producer: batches events of one writer log, each with a dedup id, and appends them durably
 //     on 2 nodes. A stream's producers all prefer the same node (xxh3(stream) % nodes), so two
@@ -12,11 +12,12 @@
 //   - Client.Latest: a compacted stream's newest value of every key.
 //   - Client.Own: an owned stream's owner, who numbers its events densely and fences the one it
 //     takes over from (owned.go, a port of the Rust SDK's owner).
-package precog
+package fiber
 
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -175,9 +176,16 @@ type frame struct {
 	body []byte
 }
 
-func dial(ctx context.Context, addr, token string) (*conn, error) {
-	var d net.Dialer
-	nc, err := d.DialContext(ctx, "tcp", addr)
+// dial opens addr (tcp://host:port, or tls://host:port with tlsCfg: crypto/tls checks the node's
+// certificate against its RootCAs and the host) and says hello.
+func dial(ctx context.Context, addr, token string, tlsCfg *tls.Config) (*conn, error) {
+	var nc net.Conn
+	var err error
+	if at, ok := strings.CutPrefix(addr, "tls://"); ok {
+		nc, err = (&tls.Dialer{Config: tlsCfg}).DialContext(ctx, "tcp", at)
+	} else {
+		nc, err = new(net.Dialer).DialContext(ctx, "tcp", strings.TrimPrefix(addr, "tcp://"))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -186,17 +194,17 @@ func dial(ctx context.Context, addr, token string) (*conn, error) {
 	body, _ := json.Marshal(hello{Token: token})
 	// the node answers an accepted hello with an Ack of its protocol (empty before AppendMany)
 	// and closes the connection otherwise; one below this client's would close it on a frame of
-	// appends or a shadow, and no release kept is one
+	// appends, and no release kept is one
 	f, err := c.call(ctx, kindHello, body)
 	if err != nil {
 		c.fail(err)
-		return nil, fmt.Errorf("precog: hello to %s: %w", addr, err)
+		return nil, fmt.Errorf("fiber: hello to %s: %w", addr, err)
 	}
 	var proto uint32
 	if len(f.body) >= 4 {
 		proto = binary.LittleEndian.Uint32(f.body)
 	}
-	if proto < peerProtocol {
+	if proto < oldestPeerProtocol {
 		err := fmt.Errorf("%w: %s: a node of peer protocol %d (0: its hello answer says none): this client speaks %d", ErrOldProtocol, addr, proto, peerProtocol)
 		c.fail(err)
 		return nil, err
@@ -214,7 +222,7 @@ func (c *conn) readLoop() {
 		}
 		n := binary.LittleEndian.Uint32(hdr[:4])
 		if n < 9 || n > maxFrameBytes {
-			c.fail(fmt.Errorf("precog: bad frame length %d", n))
+			c.fail(fmt.Errorf("fiber: bad frame length %d", n))
 			return
 		}
 		if _, err := io.ReadFull(r, hdr[4:13]); err != nil {
@@ -248,7 +256,7 @@ func (c *conn) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err == nil {
-		c.err = fmt.Errorf("precog: connection closed: %w", err)
+		c.err = fmt.Errorf("fiber: connection closed: %w", err)
 		close(c.done)
 		c.nc.Close()
 	}
@@ -271,10 +279,14 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 		c.mu.Unlock()
 	}
 	c.wmu.Lock()
-	if d, ok := ctx.Deadline(); ok {
+	d, ok := ctx.Deadline()
+	if ok {
 		_ = c.nc.SetWriteDeadline(d)
 	}
 	_, err := c.nc.Write(encodeFrame(kind, id, body))
+	if ok { // (this request's, not the shared connection's later writes')
+		_ = c.nc.SetWriteDeadline(time.Time{})
+	}
 	c.wmu.Unlock()
 	if err != nil {
 		forget()
@@ -284,7 +296,7 @@ func (c *conn) call(ctx context.Context, kind byte, body []byte) (frame, error) 
 	select {
 	case f := <-ch:
 		if f.kind == kindError {
-			return f, fmt.Errorf("precog: remote error: %s", f.body)
+			return f, fmt.Errorf("fiber: remote error: %s", f.body)
 		}
 		return f, nil
 	case <-c.done:
@@ -311,10 +323,23 @@ type Client struct {
 	addrs []string
 	token string
 	links []link
+	// the client's lifetime: what runs in the background for it (an append in flight, an
+	// owner's tell) ends at Close, and nothing dials after it
+	ctx  context.Context
+	stop context.CancelFunc
 	// AppendWindow is how many AppendMany frames a node may have unanswered: the appends waiting
 	// for it meanwhile go together in the next. 0: each append alone. Set it before the first
 	// append.
 	AppendWindow int
+	// TLS is what a tls:// node is dialed with: its RootCAs the CAs the node's certificate is
+	// checked against (nil: the system's), its ServerName the address's host when empty. Set
+	// it before the first request.
+	TLS *tls.Config
+	// RPCTimeout is how long a request waits for its node's answer; AppendDeadline how long an
+	// append is tried on the nodes in turn before it fails with its outcome unknown. Connect
+	// sets them to 1.5 s and 30 s; 0 or less is that default too. Set them before the first
+	// request.
+	RPCTimeout, AppendDeadline time.Duration
 }
 
 type link struct {
@@ -322,24 +347,32 @@ type link struct {
 	c  *conn
 }
 
-// Connect makes a client for the nodes at `nodes` (tcp://host:port each). It dials nothing yet.
+// Connect makes a client for the nodes at `nodes` (tcp://host:port each, or tls://host:port of
+// nodes that serve TLS: see TLS). It dials nothing yet.
 func Connect(nodes []string, token string) (*Client, error) {
 	if len(nodes) == 0 {
-		return nil, errors.New("precog: no nodes")
+		return nil, errors.New("fiber: no nodes")
 	}
-	cl := &Client{token: token, links: make([]link, len(nodes)), AppendWindow: 8}
+	cl := &Client{token: token, links: make([]link, len(nodes)), AppendWindow: 8,
+		RPCTimeout: rpcTimeout, AppendDeadline: appendDeadline}
+	cl.ctx, cl.stop = context.WithCancel(context.Background())
 	for _, n := range nodes {
 		a, ok := strings.CutPrefix(n, "tcp://")
-		if _, _, err := net.SplitHostPort(a); !ok || err != nil {
-			return nil, fmt.Errorf("precog: bad address (want tcp://host:port): %s", n)
+		if !ok {
+			a, ok = strings.CutPrefix(n, "tls://")
 		}
-		cl.addrs = append(cl.addrs, a)
+		if _, _, err := net.SplitHostPort(a); !ok || err != nil {
+			return nil, fmt.Errorf("fiber: bad address (want tcp://host:port or tls://host:port): %s", n)
+		}
+		cl.addrs = append(cl.addrs, n)
 	}
 	return cl, nil
 }
 
-// Close closes every connection; in-flight requests fail.
+// Close closes every connection of the client's requests (in-flight ones fail) and ends what
+// runs in the background for it; a Follow has a connection of its own, closed by its Close.
 func (cl *Client) Close() error {
+	cl.stop() // (first: a link dialing now holds its mu, and is failed below once it has it)
 	for i := range cl.links {
 		l := &cl.links[i]
 		l.mu.Lock()
@@ -357,6 +390,36 @@ func (cl *Client) preferred(stream string) int {
 	return int(xxh3.HashString(stream) % uint64(len(cl.addrs)))
 }
 
+func (cl *Client) rpcTimeout() time.Duration {
+	if cl.RPCTimeout > 0 {
+		return cl.RPCTimeout
+	}
+	return rpcTimeout
+}
+
+func (cl *Client) appendDeadline() time.Duration {
+	if cl.AppendDeadline > 0 {
+		return cl.AppendDeadline
+	}
+	return appendDeadline
+}
+
+// dial opens a connection to node i, unless the client is closed; Close ends a dial (and its
+// TLS handshake and hello) in flight.
+func (cl *Client) dial(ctx context.Context, i int) (*conn, error) {
+	if cl.ctx.Err() != nil {
+		return nil, ErrClosed
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(cl.ctx, cancel)()
+	c, err := dial(ctx, cl.addrs[i], cl.token, cl.TLS)
+	if err != nil && cl.ctx.Err() != nil {
+		return nil, ErrClosed
+	}
+	return c, err
+}
+
 func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
 	l := &cl.links[i]
 	l.mu.Lock()
@@ -368,7 +431,7 @@ func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
 			return l.c, nil
 		}
 	}
-	c, err := dial(ctx, cl.addrs[i], cl.token)
+	c, err := cl.dial(ctx, i)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +442,7 @@ func (cl *Client) link(ctx context.Context, i int) (*conn, error) {
 // call sends one request to node i; on any failure it drops the link, so a hung connection
 // is not reused.
 func (cl *Client) call(ctx context.Context, i int, kind byte, body []byte) (frame, error) {
-	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
 	defer cancel()
 	c, err := cl.link(ctx, i)
 	if err != nil {
@@ -405,10 +468,10 @@ func (cl *Client) drop(i int, c *conn, err error) {
 
 // appendOnce sends one attempt of an append to node i, and its answer: in the next AppendMany
 // frame to it, with every append waiting when that frame goes, at most AppendWindow frames
-// unanswered (precog's crates/models/src/append_many.rs); alone, as an Append, with a window
+// unanswered (fiber's crates/models/src/append_many.rs); alone, as an Append, with a window
 // of 0.
 func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, error) {
-	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cl.rpcTimeout())
 	defer cancel()
 	c, err := cl.link(ctx, i)
 	if err != nil {
@@ -439,6 +502,17 @@ func (cl *Client) appendOnce(ctx context.Context, i int, body []byte) (frame, er
 // flush sends node i what waits for it on c, a frame at a time, until nothing does: a frame of
 // one as an Append. Ack k is append k's, and an answer that is not one ack each fails them all:
 // each is then retried on its own (append).
+// frameOf is how many of the appends waiting go in the next frame: as many as a frame holds, of
+// its bytes and its parts, and at least one.
+func frameOf(waiting []waiter) int {
+	n, size := 1, 4+len(waiting[0].body)
+	for n < min(len(waiting), maxPartsPerFrame) && size+4+len(waiting[n].body) <= maxFrameBytes-1024 {
+		size += 4 + len(waiting[n].body)
+		n++
+	}
+	return n
+}
+
 func (cl *Client) flush(i int, c *conn) {
 	for {
 		c.qmu.Lock()
@@ -447,12 +521,7 @@ func (cl *Client) flush(i int, c *conn) {
 			c.qmu.Unlock()
 			return
 		}
-		// (as many as a frame holds, and at least one)
-		n, size := 1, 4+len(c.waiting[0].body)
-		for n < len(c.waiting) && size+4+len(c.waiting[n].body) <= maxFrameBytes-1024 {
-			size += 4 + len(c.waiting[n].body)
-			n++
-		}
+		n := frameOf(c.waiting)
 		group := append([]waiter(nil), c.waiting[:n]...)
 		c.waiting = c.waiting[n:]
 		c.qmu.Unlock()
@@ -464,7 +533,7 @@ func (cl *Client) flush(i int, c *conn) {
 			}
 			kind, body = kindAppendMany, encodeAppendMany(bodies)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		ctx, cancel := context.WithTimeout(cl.ctx, cl.rpcTimeout())
 		f, err := c.call(ctx, kind, body)
 		cancel()
 		if err != nil {
@@ -473,7 +542,7 @@ func (cl *Client) flush(i int, c *conn) {
 		acks := [][]byte{f.body}
 		if err == nil && kind == kindAppendMany {
 			if f.kind != kindAck {
-				err = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
 			} else {
 				acks, err = decodeAcks(f.body, n)
 			}
@@ -501,7 +570,7 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 		if f, err = cl.call(ctx, node, kindControl, body); err == nil {
 			var r controlResp
 			if f.kind != kindControlResp {
-				err = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
+				err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
 			} else if err = json.Unmarshal(f.body, &r); err == nil {
 				return node, r, nil
 			}
@@ -510,20 +579,23 @@ func (cl *Client) control(ctx context.Context, start int, req control) (int, con
 			break
 		}
 	}
-	return 0, controlResp{}, fmt.Errorf("precog: no node answered: %w", err)
+	return 0, controlResp{}, fmt.Errorf("fiber: no node answered: %w", err)
 }
 
 // ErrOldProtocol is a node whose hello answer says a peer protocol below this client's: it would
-// close the connection on a frame of appends or a shadow, and no release kept is one.
-var ErrOldProtocol = errors.New("precog: an older node")
+// close the connection on a frame of appends, and no release kept is one.
+var ErrOldProtocol = errors.New("fiber: an older node")
+
+// ErrClosed is a request to a client after its Close.
+var ErrClosed = errors.New("fiber: client closed")
 
 // ErrRefused is an append a node refused (a conflict, a rejection): none of the batch is stored.
-var ErrRefused = errors.New("precog: append refused")
+var ErrRefused = errors.New("fiber: append refused")
 
 // append sends batch bytes, starting at `preferred` and failing over round-robin on transport
-// errors, timeouts or Unknown outcomes until appendDeadline. Retrying the same bytes is safe.
+// errors, timeouts or Unknown outcomes until AppendDeadline. Retrying the same bytes is safe.
 func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copies byte) error {
-	ctx, cancel := context.WithTimeout(ctx, appendDeadline)
+	ctx, cancel := context.WithTimeout(ctx, cl.appendDeadline())
 	defer cancel()
 	body := encodeAppend(copies, batch)
 	n := len(cl.addrs)
@@ -538,23 +610,23 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 			// a deployment to fix, not a node to fail over from (it was sent nothing); the
 			// answer only if no attempt before may have stored it
 			if unknown {
-				return fmt.Errorf("precog: append outcome unknown after %d attempts: %v, then %w", attempt, last, err)
+				return fmt.Errorf("fiber: append outcome unknown after %d attempts: %v, then %w", attempt, last, err)
 			}
 			return err
 		case err != nil:
 			last, unknown = err, true
 		case f.kind != kindAck || len(f.body) != 10:
-			last = fmt.Errorf("precog: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
+			last = fmt.Errorf("fiber: bad ack (kind %d, %d bytes)", f.kind, len(f.body))
 		case f.body[0] <= 1: // Ok, Duplicate
 			return nil
 		case f.body[0] == 2 || f.body[0] == 4: // Conflict, Rejected
 			return fmt.Errorf("%w (status %d)", ErrRefused, f.body[0])
 		default: // Unknown: fewer copies than asked; retry
 			unknown = true
-			last = fmt.Errorf("precog: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
+			last = fmt.Errorf("fiber: append outcome unknown (status %d, %d copies)", f.body[0], f.body[1])
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("precog: append outcome unknown after %d attempts: %w", attempt, last)
+			return fmt.Errorf("fiber: append outcome unknown after %d attempts: %w", attempt, last)
 		}
 		node = (node + 1) % n
 		if attempt%n == 0 {
@@ -564,179 +636,6 @@ func (cl *Client) append(ctx context.Context, preferred int, batch []byte, copie
 			}
 		}
 	}
-}
-
-// DedupDigest is an event's name in its stream's dedup index: xxh3 of its DedupKey, seeded by
-// the stream's own xxh3 (precog's proto::dedup_digest). A Standby's shadow names events by it.
-func DedupDigest(stream string, dedupID []byte) uint64 {
-	return xxh3.HashSeed(DedupKey(dedupID), xxh3.HashString(stream))
-}
-
-// shadowWait is the most a node's shadow_wait_ms may add to a shadow's answer.
-const shadowWait = 10 * time.Second
-
-// shadow sends a Standby's shadow of hashes to the stream's preferred node and then the others
-// in turn until one answers, and returns the hashes its want names. A node whose hello said a
-// protocol below 3 is refused when it is dialled (ErrOldProtocol), and the next one tried.
-func (cl *Client) shadow(ctx context.Context, stream string, hashes []uint64) ([]uint64, error) {
-	body := encodeShadow(stream, hashes)
-	n := len(cl.addrs)
-	err := errors.New("precog: no node to send a shadow to")
-	for i := range n {
-		node := (cl.preferred(stream) + i) % n
-		var want []uint64
-		if want, err = cl.shadowAt(ctx, node, body); err == nil {
-			return want, nil
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, err
-}
-
-func (cl *Client) shadowAt(ctx context.Context, node int, body []byte) ([]uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, rpcTimeout+shadowWait)
-	defer cancel()
-	c, err := cl.link(ctx, node)
-	if err != nil {
-		return nil, err
-	}
-	f, err := c.call(ctx, kindShadow, body)
-	if err != nil {
-		cl.drop(node, c, err)
-		return nil, err
-	}
-	if f.kind != kindWant {
-		return nil, fmt.Errorf("precog: unexpected frame kind %d to a shadow", f.kind)
-	}
-	return decodeWant(f.body)
-}
-
-// Standby returns the standby of an A/B pair of collectors writing `stream` as writer log
-// `writer` (precog's crates/models/src/ab_dedup.rs). It mirrors the Rust SDK's Standby.
-func (cl *Client) Standby(stream, writer string) *Standby {
-	return &Standby{cl: cl, log: logID{stream, writer, uint64(time.Now().UnixNano())}, held: map[uint64]held{}}
-}
-
-// Standby sends each event's dedup hash (a shadow) instead of the event, and the event in full
-// only when the nodes want it, as an ordinary append (a fill). The active collector is an
-// ordinary Producer of the stream sending the same dedup ids. The stream's nodes must keep dedup
-// (dedup_window_ms) and speak protocol 3. What it holds grows while its Flushes keep failing
-// (an event only it saw is let go of only once settled): Held says how much. A Standby is not
-// safe for concurrent use.
-type Standby struct {
-	cl *Client
-	// its fills' writer log, and the sequence the next fill takes
-	log     logID
-	nextSeq uint64
-	// each event by its DedupDigest, held until its shadow is answered and its fill, if wanted,
-	// acknowledged; what a Flush did not settle, the next goes on with
-	held map[uint64]held
-	// fill batches sent and not acknowledged, with the digests each carries: settled only by
-	// their own acknowledgement, the same bytes sent again (rule FillSettles), never by a
-	// shadow, which a node could match against the fill's copy while it is on that node alone
-	fills []fill
-}
-
-type held struct {
-	timeUs      uint64
-	id, payload []byte
-}
-
-type fill struct {
-	batch  []byte
-	hashes []uint64
-}
-
-// Send holds an event until a Flush settles it. An event with no dedup id has no hash to send:
-// a Producer sends it.
-func (s *Standby) Send(timeUs uint64, dedupID, payload []byte) error {
-	if len(dedupID) == 0 {
-		return errors.New("precog: a standby's event needs a dedup id")
-	}
-	s.held[DedupDigest(s.log.Stream, dedupID)] = held{timeUs, append([]byte(nil), dedupID...), append([]byte(nil), payload...)}
-	return nil
-}
-
-// Held is how many events are held, not yet settled.
-func (s *Standby) Held() int { return len(s.held) }
-
-// Flush sends again any fill not yet acknowledged, then the shadow of every other event held,
-// appends those the nodes want, and lets go of each once it is settled: matched by a stored
-// copy, or filled and acknowledged. It returns how many were filled anew. On an error what is
-// held stays held, and the next Flush goes on from there.
-func (s *Standby) Flush(ctx context.Context) (int, error) {
-	// the stream's first node, where the active's appends go, and as many copies as the stream's
-	// nodes say, two at most (rule FillSettles: not the one of a cluster of one, for a client
-	// given one node of many; nor more than a stream on one node takes)
-	node, copies := s.cl.preferred(s.log.Stream), byte(min(len(s.cl.addrs), 2))
-	if its, n, err := s.cl.nodesOf(ctx, s.log.Stream, node); err == nil {
-		node, copies = its[0], byte(min(n, 2))
-	}
-	for len(s.fills) > 0 {
-		if err := s.cl.append(ctx, node, s.fills[0].batch, copies); err != nil {
-			return 0, err
-		}
-		s.settleFill()
-	}
-	hashes := make([]uint64, 0, len(s.held))
-	for h := range s.held {
-		hashes = append(hashes, h)
-	}
-	filled := 0
-	for len(hashes) > 0 {
-		shadowed := hashes[:min(len(hashes), maxShadow)]
-		hashes = hashes[len(shadowed):]
-		want, err := s.cl.shadow(ctx, s.log.Stream, shadowed)
-		if err != nil {
-			return filled, err
-		}
-		wanted := map[uint64]bool{}
-		for _, h := range want {
-			if _, ok := s.held[h]; ok {
-				wanted[h] = true
-			}
-		}
-		// the rest matched a stored copy: settled
-		for _, h := range shadowed {
-			if !wanted[h] {
-				delete(s.held, h)
-			}
-		}
-		ws := make([]uint64, 0, len(wanted))
-		for h := range wanted {
-			ws = append(ws, h)
-		}
-		for i := 0; i < len(ws); i += maxEvents {
-			part := ws[i:min(i+maxEvents, len(ws))]
-			events := make([]pending, len(part))
-			for j, h := range part {
-				e := s.held[h]
-				events[j] = pending{e.timeUs, DedupKey(e.id), e.payload}
-			}
-			b, err := encodeBatch(s.log, s.nextSeq, events, false)
-			if err != nil {
-				return filled, err
-			}
-			s.nextSeq += uint64(len(part))
-			s.fills = append(s.fills, fill{b, part})
-			if err := s.cl.append(ctx, node, b, copies); err != nil {
-				return filled, err
-			}
-			s.settleFill()
-			filled += len(part)
-		}
-	}
-	return filled, nil
-}
-
-// settleFill lets go of the oldest fill's events: it is acknowledged.
-func (s *Standby) settleFill() {
-	for _, h := range s.fills[0].hashes {
-		delete(s.held, h)
-	}
-	s.fills = s.fills[1:]
 }
 
 // Producer returns a writer log of `stream` named `writer`, with a new (time-based) epoch.
@@ -764,7 +663,7 @@ func (cl *Client) Consumer(ctx context.Context, stream, group string, start Star
 // ConsumerAt returns a reader from a cursor the caller kept; it has no group to commit to.
 func (cl *Client) ConsumerAt(stream string, cursor Cursor) *Consumer {
 	c := &Consumer{cl: cl, stream: stream, cursor: Cursor{}, node: cl.preferred(stream),
-		foldAt: foldAt, foldAfter: time.Now()}
+		foldAt: foldAt, foldAfter: time.Now(), dedupCap: DedupMaxEntries}
 	for l, s := range cursor {
 		c.cursor[l] = s
 	}
@@ -793,31 +692,81 @@ func (cl *Client) resolve(ctx context.Context, stream, group string, s Start) (C
 	case r.Op == "cursor" && s.kind == startCommitted:
 		return cl.resolve(ctx, stream, group, *s.or)
 	}
-	return nil, fmt.Errorf("precog: unexpected %s response", r.Op)
+	return nil, fmt.Errorf("fiber: unexpected %s response", r.Op)
 }
 
 // Latest is a compacted stream's newest value of every key.
+// It is merged from as many of the stream's nodes as meet every two that acknowledged a put (a
+// consumer's need), each key's newest by the order its node answers with it
+// (crates/models/src/latest.rs, rules `quorum` and `ordered`): one node's answer missed a put
+// the other two acknowledged.
 func (cl *Client) Latest(ctx context.Context, stream string) ([]Entry, error) {
-	_, r, err := cl.control(ctx, cl.preferred(stream), control{Op: "latest", Stream: stream})
-	if err != nil {
-		return nil, err
+	start := cl.preferred(stream)
+	its, _, err := cl.nodesOf(ctx, stream, start)
+	nodes := readers(its, err, len(cl.addrs), start)
+	need := len(nodes) - min(len(nodes), 2) + 1 // the producers' copies: two at most
+	body, _ := json.Marshal(control{Op: "latest", Stream: stream})
+	// the need nodes at once, and the next for each that fails
+	type result struct {
+		a   latestAnswer
+		err error
 	}
-	if r.Op != "latest" {
-		return nil, fmt.Errorf("precog: unexpected %s response", r.Op)
+	results := make(chan result, len(nodes))
+	ask := func(node int) {
+		f, err := cl.call(ctx, node, kindControl, body)
+		var r controlResp
+		switch {
+		case err != nil:
+		case f.kind != kindControlResp:
+			err = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
+		case json.Unmarshal(f.body, &r) != nil || r.Op != "latest":
+			err = fmt.Errorf("fiber: unexpected answer to latest: %.100s", f.body)
+		}
+		results <- result{latestAnswer{r.entries(), r.Order, r.Floor}, err}
 	}
-	return r.entries(), nil
+	next, asking := 0, 0
+	for ; next < min(need, len(nodes)); next++ {
+		asking++
+		go ask(nodes[next])
+	}
+	var answers []latestAnswer
+	var last error
+	for asking > 0 {
+		r := <-results
+		asking--
+		if r.err != nil {
+			last = r.err
+		} else {
+			answers = append(answers, r.a)
+		}
+		if len(answers) == need {
+			return mergeLatest(answers).entries, nil
+		}
+		if len(answers)+asking < need && next < len(nodes) {
+			asking++
+			go ask(nodes[next])
+			next++
+		}
+	}
+	return nil, fmt.Errorf("fiber: %d of the %d nodes needed answered: %w", len(answers), need, last)
 }
 
 // nodesOf is the stream's nodes (Control::Nodes), as the first node that answers from `start`
 // has them: their indexes here, and how many there are. A node this client was not given is
 // left out of the indexes, not of the count.
 func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int, int, error) {
+	its, n, _, err := cl.nodesAndDedup(ctx, stream, start)
+	return its, n, err
+}
+
+// nodesAndDedup is nodesOf, and the nodes' dedup window and cap (ms, ids), if they keep one.
+func (cl *Client) nodesAndDedup(ctx context.Context, stream string, start int) ([]int, int, *[2]uint64, error) {
 	asked, r, err := cl.control(ctx, start, control{Op: "nodes", Stream: stream})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	if r.Op != "nodes" {
-		return nil, 0, fmt.Errorf("precog: unexpected %s response", r.Op)
+		return nil, 0, nil, fmt.Errorf("fiber: unexpected %s response", r.Op)
 	}
 	var its []int
 	for _, m := range r.Nodes {
@@ -826,15 +775,15 @@ func (cl *Client) nodesOf(ctx context.Context, stream string, start int) ([]int,
 			continue
 		}
 		for i, a := range cl.addrs {
-			if "tcp://"+a == m.Addr {
+			if a == m.Addr {
 				its = append(its, i)
 			}
 		}
 	}
 	if len(its) == 0 {
-		return nil, 0, fmt.Errorf("precog: no node of stream %q is one this client has", stream)
+		return nil, 0, nil, fmt.Errorf("fiber: no node of stream %q is one this client has", stream)
 	}
-	return its, len(r.Nodes), nil
+	return its, len(r.Nodes), r.Dedup, nil
 }
 
 // readers is the nodes a consumer reads from, the one it last read from first: the stream's
@@ -874,7 +823,7 @@ func (cl *Client) ends(ctx context.Context, stream string) ([]ends, error) {
 			return nil, err
 		}
 		if f.kind != kindControlResp {
-			return nil, fmt.Errorf("precog: a node's answer to ends is of frame kind %d", f.kind)
+			return nil, fmt.Errorf("fiber: a node's answer to ends is of frame kind %d", f.kind)
 		}
 		var r controlResp
 		if err := json.Unmarshal(f.body, &r); err != nil {
@@ -904,8 +853,8 @@ func nextFold(n int, asked bool, now time.Time) (int, time.Time) {
 	return min(n+step, foldNear), after
 }
 
-// fold folds `cursor` by what each of the stream's nodes says (crates/client's fold; spec/
-// cursor/CursorBound.tla, Fold). Per writer, an epoch below the one every node fences below
+// fold folds `cursor` by what each of the stream's nodes says (crates/client's fold; the
+// CursorBound model, crates/models/src/cursor.rs, Fold). Per writer, an epoch below the one every node fences below
 // takes no new batch; one the cursor, or retention, is at the end of on every node is read for
 // good. The newest of those it names becomes the writer's mark, and every epoch at or below it
 // is dropped from the cursor, or named at its position if it is not at its end.
@@ -997,7 +946,7 @@ func fold(cursor Cursor, answers []ends) {
 
 // Producer appends events of one writer log in batches. A writer log is dense from sequence 0
 // within an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap
-// until it fills (#417). A producer never leaves one: a batch whose outcome is unknown is sent
+// until it fills. A producer never leaves one: a batch whose outcome is unknown is sent
 // again as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
 type Producer struct {
 	cl      *Client
@@ -1014,7 +963,7 @@ type Producer struct {
 	// the dedup ids of the batches in flight, and whether this producer sent any (Send with an id)
 	flying map[uint64]bool
 	// batches whose outcome is unknown (their deadline passed): sent again as they are, in
-	// order, before anything newer (#417: a cursor reads a writer log only as far as it goes on
+	// order, before anything newer (a cursor reads a writer log only as far as it goes on
 	// without a gap, so a log never skips a sequence of its own)
 	unsent []flight
 	dedups bool
@@ -1030,7 +979,7 @@ type flight struct {
 // SetCompression turns payload compression (one lz4 block per batch, the default) on or off.
 func (p *Producer) SetCompression(on bool) { p.compress = on }
 
-// Send buffers an event with its dedup id (live-ingestion's redpanda-dedup-key; empty: never
+// Send buffers an event with its dedup id (a Redpanda dedup fork's redpanda-dedup-key; empty: never
 // deduplicated), sent as its 8-byte hash. Flush sends it; flush when IsFull.
 func (p *Producer) Send(timeUs uint64, dedupID, payload []byte) {
 	p.dedups = p.dedups || len(dedupID) > 0
@@ -1053,7 +1002,8 @@ func (p *Producer) InFlight() int { return len(p.inFlight) }
 
 // Flush sends the buffered events as one batch, keeping up to MaxInFlight batches waiting for
 // their acks (it waits for the oldest beyond that); Sync waits for all of them. An append
-// keeps retrying the same bytes for up to 30s whatever ctx does; ctx bounds only the wait.
+// keeps retrying the same bytes for up to AppendDeadline whatever ctx does, until the
+// client's Close; ctx bounds only the wait.
 func (p *Producer) Flush(ctx context.Context) error {
 	// (what failed with its outcome unknown first, in order: its sequences are the log's)
 	if p.flying == nil {
@@ -1073,7 +1023,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 	// A node drops the copy of an id that reaches it second, and batches in flight reach it in
 	// any order: a batch that repeats an id of one in flight (the application's retry of an
 	// event) waits for it, so the first one sent is the one kept and the events stay in the
-	// order they were sent (spec/client/Retry.tla).
+	// order they were sent (the Retry model in crates/models/src/client.rs).
 	var ids []uint64
 	if p.dedups {
 		for _, e := range p.events {
@@ -1123,7 +1073,7 @@ func (p *Producer) Flush(ctx context.Context) error {
 func (p *Producer) put(ctx context.Context, ids []uint64, b []byte) {
 	ch := make(chan error, 1)
 	cl, node, copies := p.cl, p.home, p.copies
-	go func() { ch <- cl.append(context.Background(), node, b, copies) }()
+	go func() { ch <- cl.append(cl.ctx, node, b, copies) }()
 	p.inFlight = append(p.inFlight, flight{ch, ids, b})
 }
 
@@ -1195,7 +1145,7 @@ func (p *Producer) finishOldest(err error) error {
 		switch {
 		case err == nil:
 		// refused: none of it is stored, and its log is left a gap no batch fills; the producer
-		// goes on in a new epoch of its writer from sequence 0 (#417)
+		// goes on in a new epoch of its writer from sequence 0
 		case errors.Is(err, ErrRefused):
 			p.log.Epoch = max(uint64(time.Now().UnixNano()), p.log.Epoch+1)
 			p.nextSeq = 0
@@ -1221,6 +1171,109 @@ type Consumer struct {
 	// the nodes it reads from (readers), and until when they are good for (nodesAge)
 	nodes      []int
 	nodesUntil time.Time
+	// the ids it delivered within the stream's dedup window, once a node said the window
+	//: a later copy of one is skipped; rebuilt: it indexed what its cursor is past
+	seen    *seen
+	rebuilt bool
+	// dedupCap: the most ids its window holds, below its nodes' cap (SetDedupMaxEntries)
+	dedupCap uint64
+}
+
+// seen is the ids a consumer delivered within its stream's dedup window (// crates/models/src/dedup_read.rs, rule window). A stream's log may hold an id twice (dedup at
+// the write path is each node's, and best effort): its consumer skips a later copy. At its cap
+// the oldest quarter goes, and the window shortens past them (overflowed: not exact there).
+type seen struct {
+	window     time.Duration
+	cap        int
+	ids        map[uint64]struct{}
+	order      []seenAt
+	skipped    uint64
+	overflowed uint64
+	// stopped: its rebuild stopped at its read bound; what it did not read back is not indexed
+	stopped bool
+}
+
+// DedupMaxEntries is the most ids a consumer's dedup window holds by default (about 45 B
+// each, about 45 MB), or its nodes' cap if lower (Consumer.SetDedupMaxEntries).
+const DedupMaxEntries = 1_000_000
+
+// newWindow is the consumer's window, capped by its nodes' cap and its own.
+func (c *Consumer) newWindow(windowMs, cap uint64) *seen {
+	return newSeen(windowMs, min(cap, c.dedupCap))
+}
+
+// SetDedupMaxEntries sets the most ids its dedup window holds, if fewer than its nodes keep:
+// set it before the first Poll. DedupMaxEntries by default; past it DedupOverflowed counts.
+func (c *Consumer) SetDedupMaxEntries(n uint64) {
+	c.dedupCap = n
+}
+
+type seenAt struct {
+	id uint64
+	at time.Time
+}
+
+func newSeen(windowMs, cap uint64) *seen {
+	return &seen{window: time.Duration(windowMs) * time.Millisecond, cap: max(int(cap), 1),
+		ids: map[uint64]struct{}{}}
+}
+
+// admit says whether key is new within the window: then it is kept. A copy skipped is counted.
+func (s *seen) admit(key []byte, now time.Time) bool {
+	fresh := s.index(key, now)
+	if !fresh {
+		s.skipped++
+	}
+	return fresh
+}
+
+// index is admit that counts no copy: a rebuild's, which indexes what it reads back.
+func (s *seen) index(key []byte, now time.Time) bool {
+	n := 0
+	for n < len(s.order) && now.Sub(s.order[n].at) >= s.window {
+		delete(s.ids, s.order[n].id)
+		n++
+	}
+	s.order = s.order[n:]
+	id := xxh3.Hash(key)
+	if _, ok := s.ids[id]; ok {
+		return false
+	}
+	s.ids[id] = struct{}{}
+	s.order = append(s.order, seenAt{id, now})
+	if len(s.ids) > s.cap {
+		n := max(len(s.ids)/4, 1)
+		for _, e := range s.order[:n] {
+			delete(s.ids, e.id)
+		}
+		s.order = s.order[n:]
+		s.overflowed += uint64(n)
+	}
+	return true
+}
+
+// DuplicatesSkipped is the copies of an id already delivered that the consumer skipped.
+func (c *Consumer) DuplicatesSkipped() uint64 {
+	if c.seen == nil {
+		return 0
+	}
+	return c.seen.skipped
+}
+
+// DedupOverflowed is the ids its window let go before their time, at its cap (the lower of its
+// nodes' dedup_max_entries and its own): a later copy of one is not skipped.
+func (c *Consumer) DedupOverflowed() uint64 {
+	if c.seen == nil {
+		return 0
+	}
+	return c.seen.overflowed
+}
+
+// DedupRebuildStopped says whether its rebuild stopped at its bound (a cap's worth of events
+// read past its cursor) before it read back the window: a later copy of an id it did not
+// reach is not skipped.
+func (c *Consumer) DedupRebuildStopped() bool {
+	return c.seen != nil && c.seen.stopped
 }
 
 // Poll returns the next events (about maxBytes of batches), per writer in sequence order;
@@ -1247,7 +1300,7 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	}
 	// a cursor still over what a node reads from is not sent, as every node would refuse it:
 	// the poll gets nothing, and the next folds again, foldRetry on, till retention took
-	// enough of it on every node (spec/cursor/CursorBound.tla, Hold). While more writer logs
+	// enough of it on every node (the CursorBound model in crates/models/src/cursor.rs, Hold). While more writer logs
 	// than that are live, or a node down holds the fold up, the reader reads nothing
 	if len(c.cursor) > maxCursorLogs {
 		return nil, 0, nil
@@ -1258,22 +1311,36 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	}
 	nodes := c.nodes
 	if nodes == nil || !time.Now().Before(c.nodesUntil) {
-		its, _, err := c.cl.nodesOf(ctx, c.stream, c.node)
+		its, _, dedup, err := c.cl.nodesAndDedup(ctx, c.stream, c.node)
+		if dedup != nil && c.seen == nil {
+			c.seen = c.newWindow(dedup[0], dedup[1])
+		}
 		nodes, c.nodesUntil = readers(its, err, len(c.cl.addrs), c.node), time.Now().Add(nodesAge)
 	}
+	// (before its first delivery: what its cursor is past, indexed, rule rebuild; with no node
+	// up that holds it, it waits, rule whole: an error, as an empty poll says caught up)
+	if c.seen != nil && !c.rebuilt {
+		if !c.rebuild(ctx, nodes, maxBytes) {
+			c.nodes = nodes
+			return nil, 0, fmt.Errorf("fiber: a read of %s waits for a node that holds what its cursor is past, to read back its dedup window", c.stream)
+		}
+		c.rebuilt = true
+	}
 	// a node with nothing past the cursor may be behind (an acked batch is on 2 of 3): caught
-	// up only when none of the stream's nodes has more
+	// up only when none of the stream's nodes has more, and enough of them said so that one
+	// holds a copy of every acked batch, as Client.end counts them (EndCoversAcked: any
+	// n - copies + 1; the producers' copies are min(n, 2))
 	var last error
-	answered := false
+	answered, need := 0, len(nodes)-min(len(nodes), 2)+1
 	for _, node := range nodes {
 		f, err := c.cl.call(ctx, node, kindControl, body)
 		switch {
 		case err != nil:
 			last = err
 		case f.kind != kindBatches:
-			last = fmt.Errorf("precog: unexpected frame kind %d", f.kind)
+			last = fmt.Errorf("fiber: unexpected frame kind %d", f.kind)
 		default:
-			answered = true
+			answered++
 			evs, batches, err := c.take(f.body)
 			if err != nil || batches > 0 {
 				c.node, c.nodes = node, nodes
@@ -1289,10 +1356,10 @@ func (c *Consumer) poll(ctx context.Context, maxBytes uint32) ([]Event, int, err
 	if last == nil {
 		c.nodes = nodes
 	}
-	if answered {
+	if answered >= need {
 		return nil, 0, nil
 	}
-	return nil, 0, fmt.Errorf("precog: no node answered: %w", last)
+	return nil, 0, fmt.Errorf("fiber: a read of %s needs %d nodes, %d answered: %w", c.stream, need, answered, last)
 }
 
 // fold folds the cursor by what each of the stream's nodes says (fold): an error, and nothing
@@ -1333,7 +1400,7 @@ func rounds(cursor Cursor, first []ends, ask func() ([]ends, error)) [][]ends {
 }
 
 // gone is the logs `cursor` names above their writer's mark that retention took all of on
-// every node, up to its end (crates/client's gone; spec/cursor/CursorBound.tla, Forget). A
+// every node, up to its end (crates/client's gone; the CursorBound model in crates/models/src/cursor.rs, Forget). A
 // node that does not know one holds nothing of it; no answer says nothing is gone.
 func gone(cursor Cursor, answers []ends) map[Log]bool {
 	out := map[Log]bool{}
@@ -1366,7 +1433,7 @@ func gone(cursor Cursor, answers []ends) map[Log]bool {
 }
 
 // forget drops from `cursor` the logs of writers that are not fenced (a writer that never
-// comes back, precog#234) that every one of `rounds`, asked one after the other with no read
+// comes back) that every one of `rounds`, asked one after the other with no read
 // between, says are gone, if there are more rounds than nodes: a node takes a batch once, but
 // after it starts with nothing, so a copy can hide from a round by hopping to a node already
 // asked at most once a node, and once more for a wipe. Rounds of one set of nodes only.
@@ -1398,7 +1465,7 @@ func (c *Consumer) take(body []byte) ([]Event, int, error) {
 	for len(body) >= 4 {
 		n := int(binary.LittleEndian.Uint32(body))
 		if len(body)-4 < n {
-			return nil, 0, errors.New("precog: truncated batches")
+			return nil, 0, errors.New("fiber: truncated batches")
 		}
 		b, err := parseBatch(body[4 : 4+n])
 		if err != nil {
@@ -1408,14 +1475,124 @@ func (c *Consumer) take(body []byte) ([]Event, int, error) {
 		body = body[4+n:]
 		l := Log{b.log.Writer, b.log.Epoch}
 		from := c.cursor[l]
-		for _, e := range b.events {
-			if e.Seq >= from {
+		now := time.Now()
+		for i, e := range b.events {
+			key := b.keys[i]
+			if e.Seq >= from && (c.seen == nil || len(key) == 0 || c.seen.admit(key, now)) {
 				out = append(out, e)
 			}
 		}
 		c.cursor[l] = b.end
 	}
 	return out, batches, nil
+}
+
+// rebuild is rule rebuild (crates/models/src/dedup_read.rs): a consumer that starts past events
+// of the window (a committed cursor, a kept one) first indexes their ids without delivering
+// them, so that a later copy of one is skipped. It reads back the logs it is past, from where
+// each stood a window ago to its cursor; every other log is left out (its position past its
+// end). Rule whole: it reads a node that holds every log up to the cursor's position, and is
+// false with none up (it waits: one lacking a copy it delivered would let the other through).
+// Past a cap's worth of events read beyond the cursor it stops (stopped); at the window's
+// cap the oldest ids go, counted in overflowed.
+func (c *Consumer) rebuild(ctx context.Context, nodes []int, maxBytes uint32) bool {
+	if len(c.cursor) == 0 {
+		return true
+	}
+	at := func(node int, timeMs uint64) (Cursor, bool) {
+		body, err := json.Marshal(control{Op: "cursor_at", Stream: c.stream, TimeMs: &timeMs})
+		if err != nil {
+			return nil, false
+		}
+		f, err := c.cl.call(ctx, node, kindControl, body)
+		var r controlResp
+		if err != nil || json.Unmarshal(f.body, &r) != nil || r.Op != "cursor" || r.Cursor == nil {
+			return nil, false
+		}
+		return cursorFromWire(*r.Cursor), true
+	}
+	node := -1
+	for _, n := range nodes {
+		e, ok := at(n, ^uint64(0))
+		if !ok {
+			continue
+		}
+		whole := true
+		for l, to := range c.cursor {
+			// (a folded entry is a writer's older epochs read to their end: not read back)
+			if to != folded && e[l] < to {
+				whole = false
+			}
+		}
+		if whole {
+			node = n
+			break
+		}
+	}
+	if node < 0 {
+		return false
+	}
+	back, ok := at(node, uint64(time.Now().Add(-c.seen.window).UnixMilli()))
+	if !ok {
+		return false
+	}
+	// (the consumer's own cursor, a valid one, with the logs it is past in the window set back:
+	// the rest it reads past its position, nothing it indexes, and it stops once the logs it
+	// reads back reach the cursor or it read a cap's worth past it, counted)
+	req, backTo := Cursor{}, map[Log]uint64{}
+	for l, to := range c.cursor {
+		req[l] = to
+		if a, ok := back[l]; ok && a < to && to != folded {
+			req[l], backTo[l] = a, to
+		}
+	}
+	past := 0
+	for len(backTo) > 0 {
+		body, err := json.Marshal(control{Op: "read_cursor", Stream: c.stream, Cursor: req.wire(), MaxBytes: &maxBytes})
+		if err != nil {
+			return false
+		}
+		f, err := c.cl.call(ctx, node, kindControl, body)
+		if err != nil || f.kind != kindBatches {
+			return false
+		}
+		if len(f.body) < 4 {
+			return true // (read to the end)
+		}
+		rest := f.body
+		for len(rest) >= 4 {
+			n := int(binary.LittleEndian.Uint32(rest))
+			if len(rest)-4 < n {
+				return false
+			}
+			b, err := parseBatch(rest[4 : 4+n])
+			if err != nil {
+				return false
+			}
+			rest = rest[4+n:]
+			l := Log{b.log.Writer, b.log.Epoch}
+			req[l] = b.end
+			if to, ok := backTo[l]; !ok {
+				past += len(b.events)
+			} else {
+				now := time.Now()
+				for i, e := range b.events {
+					if k := b.keys[i]; len(k) > 0 && e.Seq < to {
+						c.seen.index(k, now)
+					}
+				}
+				if b.end >= to {
+					delete(backTo, l)
+				}
+			}
+			// (after any batch: the read's bound; at the window's cap the oldest ids go)
+			if past >= c.seen.cap {
+				c.seen.stopped = true
+				return true
+			}
+		}
+	}
+	return true
 }
 
 // Cursor is where the consumer is: a position valid on every node (a copy).
@@ -1430,24 +1607,25 @@ func (c *Consumer) Cursor() Cursor {
 // Commit stores the position as the group's (after the caller has made what it read durable).
 func (c *Consumer) Commit(ctx context.Context) error {
 	if c.group == "" {
-		return errors.New("precog: a ConsumerAt has no group to commit to")
+		return errors.New("fiber: a ConsumerAt has no group to commit to")
 	}
 	_, r, err := c.cl.control(ctx, c.node, control{Op: "commit", Group: c.group, Stream: c.stream, Cursor: c.cursor.wire()})
 	if err != nil {
 		return err
 	}
 	if r.Op != "committed" {
-		return fmt.Errorf("precog: unexpected %s response", r.Op)
+		return fmt.Errorf("fiber: unexpected %s response", r.Op)
 	}
 	return nil
 }
 
 // Follow is a live feed of a set of streams on one node, on a connection of its own; the
-// node carries the streams it does not hold (#273). One feed takes any number of streams.
+// node carries the streams it does not hold. One feed takes any number of streams.
 type Follow struct {
 	c       *conn
 	id      uint64
 	ch      chan frame
+	mu      sync.Mutex // members: Next writes it, Members may read it from another goroutine
 	members map[string]bool
 }
 
@@ -1471,11 +1649,11 @@ func (cl *Client) Follow(ctx context.Context, streams []string) (*Follow, error)
 		}
 		last = err
 	}
-	return nil, fmt.Errorf("precog: no node took the feed: %w", last)
+	return nil, fmt.Errorf("fiber: no node took the feed: %w", last)
 }
 
 func (cl *Client) follow(ctx context.Context, i int, body []byte) (*Follow, error) {
-	c, err := dial(ctx, cl.addrs[i], cl.token)
+	c, err := cl.dial(ctx, i)
 	if err != nil {
 		return nil, err
 	}
@@ -1520,19 +1698,23 @@ func (f *Follow) Next(ctx context.Context) ([]Event, *Changed, error) {
 		if err := json.Unmarshal(fr.body, &ch); err != nil {
 			return nil, nil, err
 		}
+		f.mu.Lock()
 		for _, s := range ch.Removed {
 			delete(f.members, s)
 		}
 		for _, s := range ch.Added {
 			f.members[s] = true
 		}
+		f.mu.Unlock()
 		return nil, &ch, nil
 	}
-	return nil, nil, fmt.Errorf("precog: feed ended: %s", fr.body)
+	return nil, nil, fmt.Errorf("fiber: feed ended: %s", fr.body)
 }
 
 // Members is the feed's set, as its answers so far say.
 func (f *Follow) Members() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	out := make([]string, 0, len(f.members))
 	for s := range f.members {
 		out = append(out, s)

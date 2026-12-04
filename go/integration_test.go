@@ -1,14 +1,16 @@
-package precog
+package fiber
 
-// The Go client end to end against a real 3-node cluster of precog-node processes, as
-// live-ingestion's producers and derived_seed use Redpanda today: two producer replicas send
+// The Go client end to end against a real 3-node cluster of fiber-node processes, as
+// What a market-data deployment moving off Redpanda needs: two producer replicas send
 // the same events with a dedup id; a reader resumes from a committed position on another
 // node, or starts at a time; a compacted stream serves its newest values. Needs
-// target/release/precog-node (or $PRECOG_NODE); skipped without it.
+// target/release/fiber-node (or $FIBER_NODE); skipped without it.
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -26,7 +28,7 @@ type cluster struct {
 	bin, dir string
 }
 
-// node is a running precog-node, and closed once it exited (its one Wait).
+// node is a running fiber-node, and closed once it exited (its one Wait).
 type node struct {
 	cmd    *exec.Cmd
 	exited chan struct{}
@@ -41,31 +43,34 @@ func (c *cluster) kill(i int) {
 }
 
 func nodeBinary(t *testing.T) string {
-	bin := os.Getenv("PRECOG_NODE")
+	bin := os.Getenv("FIBER_NODE")
 	if _, err := os.Stat(bin); bin != "" && err != nil {
-		t.Fatalf("PRECOG_NODE=%s: %v", bin, err) // CI sets it: never skip there
+		t.Fatalf("FIBER_NODE=%s: %v", bin, err) // CI sets it: never skip there
 	}
 	if bin == "" {
-		bin = "../../target/release/precog-node" // precog's own build, from clients/go
+		bin = "../../target/release/fiber-node" // fiber's own build, from clients/go
 	}
 	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no precog-node at %s (in precog: cargo build --release -p precog-cluster --bin precog-node; else set PRECOG_NODE: the binary is in ghcr.io/aperiodic-io/precog at /usr/local/bin/precog-node)", bin)
+		t.Skipf("no fiber-node at %s (in fiber: cargo build --release -p fiber-cluster --bin fiber-node; else set FIBER_NODE: the binary is in ghcr.io/aperiodic-io/fiber at /usr/local/bin/fiber-node)", bin)
 	}
 	abs, _ := filepath.Abs(bin)
 	return abs
 }
 
-// freeBase is a port p with p, p+1 and p+2 free (precog-node init numbers ports from a base).
+// nextBase is where freeBase looks next: below the kernel's ephemeral ports (32768 on), which
+// any connection on the host may be given between a probe and the node's bind (CI's "node 1
+// exited before it listened: bind 127.0.0.1:33710", a probe of port 0 released), and clear of
+// the acceptance shards' bases (12100 and up, `FIBER_ACCEPTANCE_PORT_BASE`); a run starts at
+// a place of its own in 7100..10100, so two runs on one runner seldom probe the same ports.
+var nextBase = 7100 + 3*(os.Getpid()%1000)
+
+// freeBase is a port p with p, p+1 and p+2 free (fiber-node init numbers ports from a base).
 func freeBase(t *testing.T) int {
-	for range 50 {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		base := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		ok := base < 65000
-		for i := 1; ok && i < 3; i++ {
+	for range 200 {
+		base := nextBase
+		nextBase += 3
+		ok := true
+		for i := 0; ok && i < 3; i++ {
 			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", base+i))
 			if ok = err == nil; ok {
 				l.Close()
@@ -80,15 +85,72 @@ func freeBase(t *testing.T) int {
 }
 
 // startCluster writes configs for 3 nodes (stream "state" compacted) and starts nodes `up`;
-// the others' addresses stay dead.
+// the others' addresses stay dead. A test of what several nodes do: on the Community node,
+// which runs alone, it is skipped, saying so (`go test -v` lists each).
 func startCluster(t *testing.T, up ...int) *cluster {
+	c, err := initCluster(t, 3)
+	if errors.Is(err, errCommunity) {
+		t.Skipf("needs the Enterprise edition: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range up {
+		c.start(t, i, nil)
+	}
+	return c
+}
+
+// startAny starts a cluster for a test of what holds on any cluster, one node or three: all 3
+// nodes of one, and on the Community node, which runs alone, that one (the public SDK against
+// the public node, OPEN-CORE-PLAN H2).
+func startAny(t *testing.T) *cluster {
+	c, err := initCluster(t, 3)
+	if errors.Is(err, errCommunity) {
+		c, err = initCluster(t, 1)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range c.addrs {
+		c.start(t, i, nil)
+	}
+	return c
+}
+
+// errCommunity: the node refused a cluster of more than one, as the Community edition does.
+var errCommunity = errors.New("the Community node runs alone")
+
+// communityRefusal: the Community node's refusal of a cluster (`--nodes 3 needs the Enterprise
+// edition`) in init's output, as errCommunity, when the run asks for the Community node
+// (community: FIBER_EDITION=community, which only CI's sdk-community sets). Elsewhere, or for
+// its other refusals, nil: the init error is the test's failure.
+func communityRefusal(out string, community bool) error {
+	if !community {
+		return nil
+	}
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimPrefix(strings.TrimSpace(l), "Error: ")
+		if strings.HasPrefix(l, "--nodes ") && strings.Contains(l, " needs the Enterprise edition") {
+			return fmt.Errorf("%w: %s", errCommunity, l)
+		}
+	}
+	return nil
+}
+
+// initCluster writes configs for n nodes and starts none.
+func initCluster(t *testing.T, n int) (*cluster, error) {
 	bin := nodeBinary(t)
 	dir := t.TempDir()
 	base := freeBase(t)
-	out, err := exec.Command(bin, "init", "--nodes", "3", "--dir", dir, "--base-port", fmt.Sprint(base),
-		"--segment-mb", "1", "--rpc-timeout-ms", "300").CombinedOutput()
+	// (`rpc_timeout_ms` is set at start: the Community node's init has no peers to time out)
+	out, err := exec.Command(bin, "init", "--nodes", fmt.Sprint(n), "--dir", dir, "--base-port", fmt.Sprint(base),
+		"--segment-mb", "1").CombinedOutput()
 	if err != nil {
-		t.Fatalf("init: %v %s", err, out)
+		if refused := communityRefusal(string(out), os.Getenv("FIBER_EDITION") == "community"); refused != nil {
+			return nil, refused
+		}
+		return nil, fmt.Errorf("init: %v %s", err, out)
 	}
 	var cf struct {
 		Token string   `json:"token"`
@@ -104,10 +166,7 @@ func startCluster(t *testing.T, up ...int) *cluster {
 			c.kill(i)
 		}
 	})
-	for _, i := range up {
-		c.start(t, i, nil)
-	}
-	return c
+	return c, nil
 }
 
 // start starts node i (its config edited by `edit`, if given) and waits until it listens, or
@@ -122,6 +181,7 @@ func (c *cluster) start(t *testing.T, i int, edit func(map[string]any)) {
 	}
 	cfg["streams"] = map[string]any{"state": map[string]any{"compacted": true}}
 	cfg["dedup_window_ms"] = 300000 // (off unless configured: replicas' copies are dropped)
+	cfg["rpc_timeout_ms"] = 300
 	if edit != nil {
 		edit(cfg)
 	}
@@ -187,7 +247,7 @@ func TestAProducerGivenOneNodeIsAckedOnlyOnTwoCopies(t *testing.T) {
 	}
 }
 
-// A cursor reads a writer log only as far as it goes on without a gap (#417). A batch that failed
+// A cursor reads a writer log only as far as it goes on without a gap. A batch that failed
 // with its outcome unknown (every node down) left its log a gap no batch filled: the producer went
 // on, and what it sent after was acknowledged and read by no consumer. It sends the failed batch
 // again, as it was, before the next: both are read, in order.
@@ -256,7 +316,7 @@ func numbered(n int) []string {
 }
 
 func TestReplicasPublishTheSameEventsAndAReaderSeesEachOnceInWriterOrder(t *testing.T) {
-	c := startCluster(t, 0, 1, 2)
+	c := startAny(t)
 	ctx := context.Background()
 	cl := connect(t, c)
 	a := cl.Producer("raw.trades.x", "producer-a")
@@ -303,7 +363,7 @@ func TestReplicasPublishTheSameEventsAndAReaderSeesEachOnceInWriterOrder(t *test
 // Replica b's copy of a's event is a batch dedup emptied; a reader in small steps reaches it,
 // and an empty poll there would read as caught up before b's next event.
 func TestAPollIsEmptyOnlyWhenCaughtUpEvenPastABatchDedupEmptied(t *testing.T) {
-	c := startCluster(t, 0, 1, 2)
+	c := startAny(t)
 	ctx := context.Background()
 	cl := connect(t, c)
 	a, b := cl.Producer("s", "a"), cl.Producer("s", "b")
@@ -357,12 +417,15 @@ func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// (node 0 back, empty: a read is caught up only when two of the three nodes say so, any
+	// two holding a copy of every acked batch; the one left alone cannot say)
+	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
 	rest := drain(t, ctx, r2, 1<<20)
 	all := append(payloads(first), payloads(rest)...)
 	if fmt.Sprint(all) != fmt.Sprint(numbered(40)) {
 		t.Fatalf("lost or repeated events: %v", all)
 	}
-	// brrrrr keeps its own cursor in its checkpoint and resumes from it
+	// an archiver keeps its own cursor in its checkpoint and resumes from it
 	r3 := cl2.ConsumerAt("raw.trades.x", r.Cursor())
 	if got := payloads(drain(t, ctx, r3, 1<<20)); fmt.Sprint(got) != fmt.Sprint(payloads(rest)) {
 		t.Fatalf("from a kept cursor: %v", got)
@@ -370,7 +433,7 @@ func TestACommittedPositionResumesOnAnotherNode(t *testing.T) {
 }
 
 func TestANewGroupStartsAtATime(t *testing.T) {
-	c := startCluster(t, 0, 1, 2)
+	c := startAny(t)
 	ctx := context.Background()
 	cl := connect(t, c)
 	p := cl.Producer("raw.trades.x", "producer-a")
@@ -396,7 +459,7 @@ func TestANewGroupStartsAtATime(t *testing.T) {
 // Latest is served by the Rust node from the batches it decompressed itself, so this is also
 // the round trip of a Go-compressed block (with lz4 matches) through Rust.
 func TestLatestOnACompactedStream(t *testing.T) {
-	c := startCluster(t, 0, 1, 2)
+	c := startAny(t)
 	ctx := context.Background()
 	cl := connect(t, c)
 	s := cl.Producer("state", "collector")
@@ -459,9 +522,37 @@ func TestAnEmptyPageFromANodeThatIsBehindIsNotTheEnd(t *testing.T) {
 	}
 }
 
+// Why: an acknowledged batch is on 2 of 3 nodes. A poll that heard nothing from the node it
+// asked and no answer from the other two took the one empty answer for the end, as Client.end
+// would not (it needs any n - copies + 1 nodes, EndCoversAcked): an acked event read by no
+// reader, and a fork's look at a stream it would take over, with a writer's events on it, saw
+// nothing there and took it over (owned_test's ForkExists, CI on an earlier change). It is not caught up:
+// the poll says too few of the stream's nodes answered.
+func TestAPollIsCaughtUpOnlyWhenEnoughOfTheStreamsNodesAnswered(t *testing.T) {
+	c := startCluster(t, 1, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cl := connect(t, c)
+	stream := streamOn(t, cl, 0)
+	p := cl.Producer(stream, "w")
+	p.Send(1, []byte("id"), []byte("acknowledged"))
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// node 0 is back, empty, and repairs only in an hour; the two that hold it go
+	c.start(t, 0, func(cfg map[string]any) { cfg["repair_interval_ms"] = 3_600_000 })
+	c.kill(1)
+	c.kill(2)
+	r := cl.ConsumerAt(stream, Cursor{})
+	evs, err := r.Poll(ctx, 1<<20)
+	if err == nil || !strings.Contains(err.Error(), "answered") {
+		t.Fatalf("caught up with an acked event unread: %d events, %v", len(evs), err)
+	}
+}
+
 // Why: a writer that starts again begins a log of a new epoch, and a reader's cursor names
 // every log it read: past a node's cap of them (MAX_CURSOR_LOGS) every read was refused
-// (#131). A reader folds the epochs every node fences, as the Rust reader does (#133): the
+//. A reader folds the epochs every node fences, as the Rust reader does: the
 // cursor keeps a mark and the logs not read to their end, and reads on from it.
 func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 	c := startCluster(t, 0, 1, 2)
@@ -523,7 +614,7 @@ func TestAReaderFoldsTheEpochsOfAWriterThatStartedAgain(t *testing.T) {
 	}
 }
 
-// One feed follows a set of streams (#273): its answers say its set, it gets each member's
+// One feed follows a set of streams: its answers say its set, it gets each member's
 // events, and when the node it is on is killed it ends, and opened again with its set on
 // another node it goes on.
 func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
@@ -598,172 +689,70 @@ func TestAFollowOfSeveralStreamsGoesOnWhenItsNodeIsKilled(t *testing.T) {
 	}
 }
 
-// An A/B pair (precog's crates/models/src/ab_dedup.rs): the active collector sends its events
-// in full, the standby only their hashes and its payloads of what the nodes want. A reader sees
-// each event either saw once: those both saw, those only the active saw, and those only the
-// standby saw, filled.
-func TestAStandbySendsOnlyWhatTheActiveMissed(t *testing.T) {
-	c := startCluster(t)
-	for i := range 3 {
-		c.start(t, i, func(cfg map[string]any) { cfg["shadow_wait_ms"] = 50 })
+// Why: a test skips only for the Community node's refusal of a cluster, and only on the run that
+// asks for the Community node (FIBER_EDITION=community): elsewhere that refusal is an Enterprise
+// binary that lost its edition, a failure. Its other refusals (write caching, an archive,
+// --tenant) are a failure on any run.
+func TestOnlyTheClusterRefusalSkipsAndOnlyOnTheCommunityRun(t *testing.T) {
+	nodes := "Error: --nodes 3 needs the Enterprise edition: a Community node runs alone with one copy\n"
+	if err := communityRefusal(nodes, true); !errors.Is(err, errCommunity) {
+		t.Fatalf("the cluster refusal on the Community run: %v", err)
 	}
-	ctx := context.Background()
-	cl := connect(t, c)
-	a := cl.Producer("raw.ab", "active")
-	for i := range 6 {
-		id := fmt.Sprintf("e%d", i)
-		a.Send(uint64(i), []byte(id), []byte(id))
+	if err := communityRefusal(nodes, false); err != nil {
+		t.Fatalf("the cluster refusal elsewhere is a failure, not a skip: %v", err)
 	}
-	if err := a.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	b := cl.Standby("raw.ab", "standby")
-	for i := 3; i < 9; i++ {
-		id := fmt.Sprintf("e%d", i)
-		if err := b.Send(uint64(i), []byte(id), []byte(id)); err != nil {
-			t.Fatal(err)
+	for _, other := range []string{
+		"Error: --tenant needs the Enterprise edition: a Community node runs alone with one copy",
+		"Error: archive needs the Enterprise edition: a Community node keeps no off-site archive yet",
+		"Error: bind: address in use",
+	} {
+		if err := communityRefusal(other, true); err != nil {
+			t.Fatalf("%q read as the cluster refusal: %v", other, err)
 		}
-	}
-	filled, err := b.Flush(ctx)
-	if err != nil || filled != 3 || b.Held() != 0 {
-		t.Fatalf("filled %d, held %d: %v", filled, b.Held(), err)
-	}
-	r, err := cl.Consumer(ctx, "raw.ab", "reader", Beginning())
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := payloads(drain(t, ctx, r, 4096))
-	seen := map[string]bool{}
-	for _, p := range got {
-		seen[p] = true
-	}
-	if len(got) != 9 || len(seen) != 9 {
-		t.Fatalf("want e0..e8 once each: %v", got)
-	}
-	if err := b.Send(0, nil, []byte("x")); err == nil {
-		t.Fatal("an event without a dedup id has no hash to send")
 	}
 }
 
-// A standby whose fill's outcome was unknown settles those events only by that fill's own
-// acknowledgement, sending the same batch again, never by a shadow a node could match against
-// the fill's copy while it is on that node alone (precog's ab_dedup.rs, AbLoss, FillSettles).
-func TestAStandbySettlesAFilledEventOnlyByItsFill(t *testing.T) {
+// A cluster whose nodes serve TLS is written to and read at its tls:// addresses, the nodes'
+// certificate checked against the CA the client is given.
+func TestAClusterOverTLSIsWrittenAndRead(t *testing.T) {
 	c := startCluster(t)
-	cl := connect(t, c)
-	home := cl.preferred("raw.fill")
-	metrics := fmt.Sprintf("127.0.0.1:%d", freeBase(t))
-	wait := func(i int) func(map[string]any) {
-		return func(cfg map[string]any) {
-			cfg["shadow_wait_ms"] = 50
-			if i == home {
-				cfg["listen_metrics"] = metrics
+	ca, cert, key, pool := testCerts(t)
+	at := func(name string, b []byte) string {
+		p := filepath.Join(c.dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	tlsCfg := map[string]any{"cert": at("node.pem", cert), "key": at("node.key", key), "ca": at("ca.pem", ca)}
+	for i := range c.addrs {
+		c.start(t, i, func(cfg map[string]any) {
+			cfg["tls"] = tlsCfg
+			for _, p := range cfg["peers"].([]any) {
+				peer := p.(map[string]any)
+				peer["addr"] = strings.Replace(peer["addr"].(string), "tcp://", "tls://", 1)
 			}
-		}
+		})
 	}
-	for i := range 3 {
-		c.start(t, i, wait(i))
+	for i := range c.addrs {
+		c.addrs[i] = strings.Replace(c.addrs[i], "tcp://", "tls://", 1)
 	}
-	b := cl.Standby("raw.fill", "standby")
-	for i := range 3 {
-		id := fmt.Sprintf("f%d", i)
-		if err := b.Send(uint64(i), []byte(id), []byte(id)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := range 3 {
-		if i != home {
-			c.kill(i)
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	if _, err := b.Flush(ctx); err == nil {
-		t.Fatal("a fill that reached one copy was taken")
-	}
-	cancel()
-	if b.Held() != 3 {
-		t.Fatalf("held %d: nothing is let go until its fill is acknowledged", b.Held())
-	}
-	for i := range 3 {
-		if i != home {
-			c.start(t, i, wait(i))
-		}
-	}
-	filled, err := b.Flush(context.Background())
-	if err != nil || filled != 0 || b.Held() != 0 {
-		t.Fatalf("filled %d anew, held %d: %v", filled, b.Held(), err)
-	}
-	// one shadow, the first flush's: the second sent the fill again and no shadow of it
-	if n := shadowsAnswered(t, metrics); n != "1" {
-		t.Fatalf("the preferred node answered %s shadows", n)
-	}
-	r, err := cl.Consumer(context.Background(), "raw.fill", "reader", Beginning())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := payloads(drain(t, context.Background(), r, 4096)); len(got) != 3 {
-		t.Fatalf("want f0..f2 once each: %v", got)
-	}
-}
-
-// A standby given one node of a cluster settles a filled event only on two of the stream's nodes,
-// as one given them all does: it asks the stream's nodes how many keep it (precog's ab_dedup.rs,
-// AbLoss, FillSettles). It asked for one copy, as for a cluster of one, and let go of an event on
-// that node alone.
-func TestAStandbyGivenOneNodeFillsOnTwoCopies(t *testing.T) {
-	c := startCluster(t)
-	for i := range 3 {
-		c.start(t, i, func(cfg map[string]any) { cfg["shadow_wait_ms"] = 50 })
-	}
-	all := connect(t, c)
-	its, _, err := all.nodesOf(context.Background(), "raw.one", all.preferred("raw.one"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cl, err := Connect([]string{c.addrs[its[0]]}, c.token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cl.Close() })
-	b := cl.Standby("raw.one", "standby")
-	if err := b.Send(0, []byte("e0"), []byte("e0")); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 3 {
-		if i != its[0] {
-			c.kill(i)
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	cl := connect(t, c)
+	cl.TLS = &tls.Config{RootCAs: pool}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := b.Flush(ctx); err == nil || b.Held() != 1 {
-		t.Fatalf("a fill on one node was taken (held %d, %v)", b.Held(), err)
+	p := cl.Producer("tls-s", "w")
+	for _, e := range numbered(10) {
+		p.Send(1, nil, []byte(e))
 	}
-}
-
-// shadowsAnswered is a node's precog_requests_total{kind="shadow",outcome="ok"}, read from its
-// metrics listener at addr ("0" when it answered none).
-func shadowsAnswered(t *testing.T, addr string) string {
-	conn, err := net.Dial("tcp", addr)
+	if err := p.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := cl.Consumer(ctx, "tls-s", "g", Beginning())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	fmt.Fprint(conn, "GET /metrics HTTP/1.0\r\n\r\n")
-	var b strings.Builder
-	buf := make([]byte, 1<<16)
-	for {
-		n, err := conn.Read(buf)
-		b.Write(buf[:n])
-		if err != nil {
-			break
-		}
+	if got := payloads(drain(t, ctx, r, 1<<20)); strings.Join(got, ",") != strings.Join(numbered(10), ",") {
+		t.Fatalf("%v", got)
 	}
-	const series = `precog_requests_total{kind="shadow",outcome="ok"} `
-	for _, l := range strings.Split(b.String(), "\n") {
-		if v, ok := strings.CutPrefix(l, series); ok {
-			return strings.TrimSpace(v)
-		}
-	}
-	return "0"
 }

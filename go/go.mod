@@ -1,4 +1,4 @@
-module github.com/aperiodic-io/precog-client/go
+module github.com/aperiodic-io/fiber-client/go
 
 go 1.24.7
 

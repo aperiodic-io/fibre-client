@@ -3,8 +3,8 @@
 //! SDK cuts and reassembles them (`Producer::set_chunked`, `Consumer::set_chunked`); a node
 //! reassembles them to rebuild one event of an extents stream (`crate::extents::rebuild`).
 //!
-//! **Appendable messages** (#192) ride on the same tags: a producer begins an event before it
-//! knows its end (an LLM's answer), appends to it as it is written, and commits or aborts it.
+//! **Appendable messages** ride on the same tags: a producer begins an event before it
+//! knows its end (a reply generated as it is read), appends to it as it is written, and commits or aborts it.
 //! Begin is a `FIRST` chunk, each append `MIDDLE` chunks, commit `LAST` chunks and abort one
 //! `ABORT` tag, all ordinary events of the producer's writer log (`tagged`), so there is no
 //! broker protocol. One message is open at a time in a writer log, and nothing else is sent
@@ -25,7 +25,7 @@ use anyhow::{Result, bail};
 /// its batches.
 pub const CHUNK_BYTES: usize = 512 << 10;
 /// The largest event a chunked consumer puts back together (the codec's bound).
-pub use precog_extents::MAX_EVENT_BYTES;
+pub const MAX_EVENT_BYTES: usize = 256 << 20;
 
 /// The first byte of every event of a chunked stream: the event whole, or its first, a middle
 /// or its last chunk.
@@ -394,7 +394,7 @@ mod props {
             prop_assert_eq!([got, rest].concat(), after);
         }
 
-        /// Why: a reader of deltas (an LLM's tokens on a screen) must see every part of a
+        /// Why: a reader of deltas (tokens shown as they come) must see every part of a
         /// message as it arrives, in order, with how it ended (committed, aborted, or not
         /// yet), and never a part of a message whose start it did not see. One that stops
         /// anywhere and resumes from its position gets the message it was inside again from

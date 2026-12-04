@@ -1,4 +1,4 @@
-package precog
+package fiber
 
 // The owner's tests, as clients/rust/src/owned.rs's props: the copy a takeover takes, the log
 // it makes of it, and its answers from fake nodes over TCP.
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -24,17 +25,32 @@ import (
 // outranks one whose last entry is of a middle owner, whatever their lengths; between copies
 // of one owner's log, the longer wins.
 func TestTheBestCopyIsOfTheNewestOwnerThenTheLongest(t *testing.T) {
-	a := nodeCopy{0, [][2]uint64{{1, 0}, {3, 1}}, 1}
-	b := nodeCopy{1, [][2]uint64{{2, 0}}, 2}
+	a := nodeCopy{0, [][2]uint64{{1, 0}, {3, 1}}, 1, nil}
+	b := nodeCopy{1, [][2]uint64{{2, 0}}, 2, nil}
 	if got := best([]nodeCopy{a, b}); got.node != 0 {
 		t.Fatalf("took node %d", got.node)
 	}
-	c := nodeCopy{2, [][2]uint64{{1, 0}, {3, 1}}, 3}
+	c := nodeCopy{2, [][2]uint64{{1, 0}, {3, 1}}, 3, nil}
 	if got := best([]nodeCopy{a, b, c}); got.node != 2 {
 		t.Fatalf("took node %d", got.node)
 	}
 	if best(nil) != nil {
 		t.Fatal("a copy of none")
+	}
+}
+
+// Why: the model's MC_owned_split_unheld_rank (rule rank_held): a copy that took a newer
+// owner's runs and holds less than their inherited prefix ranks by the run it holds to, below
+// an older copy holding an acknowledged entry of that prefix; filled, it ranks by the newer run.
+func TestACopyShortOfItsNewerRunRanksByTheRunItHoldsTo(t *testing.T) {
+	short := nodeCopy{0, [][2]uint64{{1, 0}, {2, 2}}, 1, nil}
+	older := nodeCopy{1, [][2]uint64{{1, 0}}, 2, nil}
+	if got := best([]nodeCopy{short, older}); got.node != 1 {
+		t.Fatalf("best is node %d", got.node)
+	}
+	filled := nodeCopy{2, [][2]uint64{{1, 0}, {2, 2}}, 2, nil}
+	if got := best([]nodeCopy{short, older, filled}); got.node != 2 {
+		t.Fatalf("best is node %d", got.node)
 	}
 }
 
@@ -49,8 +65,8 @@ func TestTheLogTakenIsCutWhereTheCopyHoldsIt(t *testing.T) {
 			t.Fatalf("%s, want %s", g, w)
 		}
 	}
-	eq(runs(nodeCopy{0, [][2]uint64{{1, 0}, {2, 4}}, 3}, 5), [][2]uint64{{1, 0}, {5, 3}})
-	eq(runs(nodeCopy{0, [][2]uint64{{1, 0}, {2, 4}}, 6}, 5), [][2]uint64{{1, 0}, {2, 4}, {5, 6}})
+	eq(runs(nodeCopy{0, [][2]uint64{{1, 0}, {2, 4}}, 3, nil}, 5), [][2]uint64{{1, 0}, {5, 3}})
+	eq(runs(nodeCopy{0, [][2]uint64{{1, 0}, {2, 4}}, 6, nil}, 5), [][2]uint64{{1, 0}, {2, 4}, {5, 6}})
 	eq(runs(nodeCopy{}, 5), [][2]uint64{{5, 0}})
 	log := [][2]uint64{{1, 0}, {2, 4}, {5, 6}}
 	if e, end := runOf(log, 4); e != 2 || end != 6 {
@@ -62,7 +78,7 @@ func TestTheLogTakenIsCutWhereTheCopyHoldsIt(t *testing.T) {
 }
 
 // Why: a node's refusal is serde's (`{"fenced":9}`, `{"deleted":7}`, `"malformed"`), and of
-// several the agent is told the one that decides: a delete before a fence, the newer epoch of
+// several the caller is told the one that decides: a delete before a fence, the newer epoch of
 // two, as the Rust owner's `refused`.
 func TestARefusalReadsAsTheNodeSaysItAndTheDecidingOneIsTold(t *testing.T) {
 	var r controlResp
@@ -164,7 +180,7 @@ func ownedClient(t *testing.T, addrs ...string) *Client {
 }
 
 // Why: a door that refuses an owner (the gateway: through it an owner would count one node's
-// promise as a majority's) must reach the agent as that refusal, not as nodes that did not
+// promise as a majority's) must reach the caller as that refusal, not as nodes that did not
 // answer, which it would wait out and take over again.
 func TestARefusedTakeoverIsSaidAsTheRefusal(t *testing.T) {
 	door := fakeOwned(t, 1, func(map[string]json.RawMessage) (byte, []byte) {
@@ -178,7 +194,7 @@ func TestARefusedTakeoverIsSaidAsTheRefusal(t *testing.T) {
 
 // Why: only a refusal of the request ends a takeover at once: a node that fails to answer
 // otherwise is passed over, and a copy's answer is counted (here a newer owner's fence, which
-// the agent is told as a Refused of kind fenced).
+// the caller is told as a Refused of kind fenced).
 func TestANodeThatFailsIsPassedOverAndACopysAnswerCounted(t *testing.T) {
 	down := fakeOwned(t, 1, func(map[string]json.RawMessage) (byte, []byte) {
 		return kindError, []byte("node shutting down")
@@ -202,6 +218,9 @@ type acceptor struct {
 	acked   []uint64
 	gone    []uint64
 	bad     []string
+	// the checkpoint its copy answers with, and the ones each request told it (F1-4)
+	ckpt *uint64
+	told []uint64
 }
 
 func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
@@ -225,6 +244,10 @@ func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 		var acked uint64
 		_ = json.Unmarshal(req["acked"], &acked) // (absent: 0, as serde's default)
 		a.acked = append(a.acked, acked)
+		var ckpt uint64
+		if json.Unmarshal(req["ckpt"], &ckpt) == nil {
+			a.told = append(a.told, ckpt)
+		}
 		var gone uint64
 		if json.Unmarshal(req["gone"], &gone) == nil {
 			a.gone = append(a.gone, gone)
@@ -248,9 +271,9 @@ func (a *acceptor) answer(req map[string]json.RawMessage) (byte, []byte) {
 			}
 		}
 	}
-	out, _ := json.Marshal(map[string]any{"op": "copy", "fence": 1, "log": json.RawMessage(req["log"]), "held": a.held})
+	out, _ := json.Marshal(map[string]any{"op": "copy", "fence": 1, "log": json.RawMessage(req["log"]), "held": a.held, "ckpt": a.ckpt})
 	if req["log"] == nil {
-		out, _ = json.Marshal(map[string]any{"op": "copy", "fence": 1, "log": [][2]uint64{}, "held": a.held})
+		out, _ = json.Marshal(map[string]any{"op": "copy", "fence": 1, "log": [][2]uint64{}, "held": a.held, "ckpt": a.ckpt})
 	}
 	return kindControlResp, out
 }
@@ -305,7 +328,7 @@ func TestANodeBehindIsToldWhatTheSourcesRetentionTook(t *testing.T) {
 }
 
 // Why: the owner tells the nodes how much of its log it knows acknowledged (`Control::Own`'s
-// `acked`, #468) after each append it acknowledged, even when it then goes idle: a node serves
+// `acked`) after each append it acknowledged, even when it then goes idle: a node serves
 // readers only that far, so an owner that said nothing would leave its last append unread.
 func TestAnOwnerTellsTheNodesWhatItKnowsAcknowledged(t *testing.T) {
 	nodes := []*acceptor{{}, {}, {}}
@@ -345,6 +368,151 @@ func TestAnOwnerTellsTheNodesWhatItKnowsAcknowledged(t *testing.T) {
 	}
 }
 
+// slowTell is an acceptor whose answer to a request that carries no batch (an owner's tell)
+// waits `wait` first.
+func slowTell(a *acceptor, wait time.Duration) func(map[string]json.RawMessage) (byte, []byte) {
+	return func(req map[string]json.RawMessage) (byte, []byte) {
+		if _, batch := req["batch"]; string(req["op"]) == `"own"` && !batch {
+			time.Sleep(wait)
+		}
+		return a.answer(req)
+	}
+}
+
+// Why: a caller that reads its own appends through a consumer reads as far as the nodes were
+// told the log is acknowledged, a tell an append sends in the background: Told waits for it,
+// so the read needs no polling (Rust's Owner::told).
+func TestToldReturnsOnceTheNodesAreTold(t *testing.T) {
+	nodes := []*acceptor{{}, {}, {}}
+	var addrs []string
+	for _, n := range nodes {
+		addrs = append(addrs, fakeOwned(t, 3, slowTell(n, 100*time.Millisecond)))
+	}
+	ctx := context.Background()
+	o, err := ownedClient(t, addrs...).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Append(ctx, []OwnedEvent{{1, []byte("a")}, {2, []byte("b")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Told(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range nodes {
+		if acked, _ := n.last(); acked != 2 {
+			t.Fatalf("node %d was told %d acknowledged when Told returned", i, acked)
+		}
+	}
+}
+
+// Why: Told is best effort: a node that does not answer (frozen) holds it up no longer than
+// toldWait, and hears it with the owner's next request.
+func TestToldWaitsForAFrozenNodeNoLongerThanItsBound(t *testing.T) {
+	nodes := []*acceptor{{}, {}, {}}
+	addrs := []string{fakeOwned(t, 3, nodes[0].answer), fakeOwned(t, 3, nodes[1].answer),
+		fakeOwned(t, 3, slowTell(nodes[2], 10*time.Second))}
+	ctx := context.Background()
+	o, err := ownedClient(t, addrs...).Own(ctx, "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := o.Told(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < toldWait/2 || took > 2*toldWait {
+		t.Fatalf("Told took %v (bound %v)", took, toldWait)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := o.Told(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Told of a cancelled ctx: %v", err)
+	}
+}
+
+// Why: a claim resumes from the stream's latest checkpoint (F1-4): a takeover keeps the latest
+// a copy hands it below its length (a node's is acknowledged), and tells the nodes it with every
+// request (`Control::Own`'s `ckpt`, model rule `ckpt_acked`); its own checkpoint, once
+// acknowledged, is then the one it tells and reads; a handoff left last is the last word.
+func TestATakeoverKeepsTheLatestCheckpointAndTellsIt(t *testing.T) {
+	at := func(k uint64) *uint64 { return &k }
+	nodes := []*acceptor{{held: 3, ckpt: at(1)}, {held: 3, ckpt: at(2)}, {held: 3, ckpt: at(7)}}
+	var addrs []string
+	for _, n := range nodes {
+		addrs = append(addrs, fakeOwned(t, 3, n.answer))
+	}
+	ctx := context.Background()
+	o, err := ownedClient(t, addrs...).Takeover(ctx, "acme/s", 2)
+	if k, ok := o.CheckpointSeq(); err != nil || !ok || k != 2 {
+		t.Fatalf("checkpoint %d %v: %v", k, ok, err)
+	}
+	told := func(want uint64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for i, n := range nodes {
+			for {
+				n.mu.Lock()
+				ok := slices.Contains(n.told, want)
+				n.mu.Unlock()
+				if ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("node %d was never told checkpoint %d", i, want)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+	told(2)
+	seq, err := o.Checkpoint(ctx, 9, json.RawMessage(`{"s":1}`))
+	if k, _ := o.CheckpointSeq(); err != nil || seq != 3 || k != 3 {
+		t.Fatalf("checkpoint at %d (%v), the owner's %d", seq, err, k)
+	}
+	told(3)
+	k, state, ok, err := o.ReadCheckpoint(ctx)
+	if err != nil || !ok || k != 3 || string(state) != `{"s":1}` {
+		t.Fatalf("read %d %s %v %v", k, state, ok, err)
+	}
+	if _, _, ok, err := o.LastHandoff(ctx); ok || err != nil {
+		t.Fatalf("a checkpoint read as a handoff: %v", err)
+	}
+	h, err := o.Handoff(ctx, 10, "worker-b", "yours")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, e, ok, err := o.LastHandoff(ctx)
+	if want := (ControlEvent{Type: "handoff", FromEpoch: 2, To: "worker-b", Note: "yours"}); err != nil || !ok || seq != h || !reflect.DeepEqual(e, want) {
+		t.Fatalf("last handoff %d %+v %v %v", seq, e, ok, err)
+	}
+}
+
+// Why: an owned stream's control events are typed by their payload (F1-4), as the Rust SDK's
+// ControlEvent: each reads as its type, a fork's as the fork event it always was, and one of
+// another type or missing a field is no control event.
+func TestAControlEventReadsAsItsTypeAndOtherEventsAsNone(t *testing.T) {
+	for _, c := range []struct {
+		payload string
+		want    ControlEvent
+		ok      bool
+	}{
+		{`{"state":{"n":[1]},"type":"checkpoint"}`, ControlEvent{Type: "checkpoint", State: json.RawMessage(`{"n":[1]}`)}, true},
+		{`{"from":1733000000000000001,"note":"","to":"b","type":"handoff"}`, ControlEvent{Type: "handoff", FromEpoch: 1733000000000000001, To: "b"}, true},
+		{string(forkEvent("acme/a", 3)), ControlEvent{Type: "fork", From: "acme/a", At: 3}, true},
+		{`{"type":"checkpoints","state":1}`, ControlEvent{}, false},
+		{`{"type":"handoff","to":"b","note":""}`, ControlEvent{}, false},
+		{`{"type":"fork","from":1,"at":1}`, ControlEvent{}, false},
+		{`[1]`, ControlEvent{}, false},
+		{"text", ControlEvent{}, false},
+	} {
+		got, ok := ParseControlEvent([]byte(c.payload))
+		if ok != c.ok || (ok && !reflect.DeepEqual(got, c.want)) {
+			t.Errorf("%s: %+v %v", c.payload, got, ok)
+		}
+	}
+}
+
 // Why: an append whose outcome is not known (no majority answered) leaves the owner unable to
 // say what the log holds, so it takes no other append until it takes over again.
 func TestAnAppendWithoutAMajorityPoisonsTheOwner(t *testing.T) {
@@ -373,7 +541,7 @@ func TestAnAppendWithoutAMajorityPoisonsTheOwner(t *testing.T) {
 	}
 }
 
-// Against real nodes (needs precog-node, as integration_test.go): an owner numbers its events
+// Against real nodes (needs fiber-node, as integration_test.go): an owner numbers its events
 // densely; one that takes over with a node down holds every acknowledged event at its number,
 // and the owner it superseded, still running, is refused at its next batch as fenced; a third,
 // with the node that was down back behind and another down, holds them all too.
@@ -486,14 +654,14 @@ func TestAPoisonedOwnersUnacknowledgedBatchIsNotRead(t *testing.T) {
 	}
 }
 
-// Why: a fork (Rust's owned::fork, docs/OWNED-AND-FORKS.md F2-0) reads as the stream's first
+// Why: a fork (Rust's owned::fork, the design notes F2-0) reads as the stream's first
 // `at` events, times and bytes alike, then its fork event naming the stream and `at`, then the
 // fork's own events. A fork cut short (its stream holds a prefix of the copy and no fork event)
 // goes on from where it got to when asked again, and one asked again once it finished finds its
 // stream whole and takes nothing over. A fork at another point, past the stream's end, of a
 // plain stream or to one, is refused before anything is taken over.
 func TestAForkReadsAsTheStreamsFirstEventsAndACutShortForkGoesOn(t *testing.T) {
-	c := startCluster(t, 0, 1, 2)
+	c := startAny(t)
 	ctx := context.Background()
 	cl := connect(t, c)
 	events := func(from, n int) []OwnedEvent {
@@ -528,8 +696,13 @@ func TestAForkReadsAsTheStreamsFirstEventsAndACutShortForkGoesOn(t *testing.T) {
 	if again, err := cl.Fork(ctx, "acme/a", 3, "acme/b"); err != nil || again != nil {
 		t.Fatalf("asked again once whole: %+v %v", again, err)
 	}
-	got := drain(t, ctx, cl.ConsumerAt("acme/b", Cursor{}), 1<<20)
 	want := []string{"e0", "e1", "e2", `{"at":3,"from":"acme/a","type":"fork"}`, "mine"}
+	// (a reader reads as far as the owner told the nodes it is acknowledged, a tell an append
+	// sends in the background: Told waits for it)
+	if err := b.Told(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := drain(t, ctx, cl.ConsumerAt("acme/b", Cursor{}), 1<<20)
 	if !slices.Equal(payloads(got), want) {
 		t.Fatalf("read %q", payloads(got))
 	}
@@ -540,7 +713,7 @@ func TestAForkReadsAsTheStreamsFirstEventsAndACutShortForkGoesOn(t *testing.T) {
 	}
 	p := cl.Producer("acme/plain", "w")
 	p.Send(1, nil, []byte("x"))
-	if err := p.Flush(ctx); err != nil {
+	if err := p.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range []struct {
@@ -562,7 +735,7 @@ func TestAForkReadsAsTheStreamsFirstEventsAndACutShortForkGoesOn(t *testing.T) {
 }
 
 // Why: a door that refuses an owner (the gateway's frames, where tenants are) refuses a fork
-// too, and the agent is told so at once.
+// too, and the caller is told so at once.
 func TestAForkThroughADoorThatRefusesOwnersIsSaidAsTheRefusal(t *testing.T) {
 	door := fakeOwned(t, 1, func(map[string]json.RawMessage) (byte, []byte) {
 		return kindError, []byte("forbidden: an owned stream, through the gateway")
@@ -570,5 +743,165 @@ func TestAForkThroughADoorThatRefusesOwnersIsSaidAsTheRefusal(t *testing.T) {
 	_, err := ownedClient(t, door).Fork(context.Background(), "acme/a", 1, "bolt/b")
 	if err == nil || !strings.Contains(err.Error(), "forbidden: an owned stream") {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Against real nodes (Rust's a_read_leaves_out_a_superseded_owner_s_batch_past_its_run):
+// a node answers a fetch from the batch that holds the sequence number asked for, so a read from
+// inside a batch reads from there, not from the next batch on. And a superseded owner's batch
+// that only a minority took, past its run's end in the new owner's log, is never read.
+func TestAReadFromInsideABatchReadsFromThereAndLeavesOutASupersededOwnersBatch(t *testing.T) {
+	c := startCluster(t, 0, 1, 2)
+	ctx := context.Background()
+	ev := func(ps ...string) []OwnedEvent {
+		var es []OwnedEvent
+		for _, p := range ps {
+			es = append(es, OwnedEvent{1, []byte(p)})
+		}
+		return es
+	}
+	a, err := connect(t, c).Own(ctx, "loser/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Append(ctx, ev("a0")); err != nil {
+		t.Fatal(err)
+	}
+	// (only node 0 takes the old owner's next batch: refused, at a minority)
+	c.kill(1)
+	c.kill(2)
+	if _, err := a.Append(ctx, ev("loser", "loser")); err == nil {
+		t.Fatal("acknowledged on 1 of 3")
+	}
+	c.start(t, 1, nil)
+	c.start(t, 2, nil)
+	// (a new owner from the other two, which never saw it)
+	c.kill(0)
+	b, err := connect(t, c).Own(ctx, "loser/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Append(ctx, ev("b1")); err != nil {
+		t.Fatal(err)
+	}
+	c.start(t, 0, nil)
+	// (node 0 brought up to the new owner's log: with node 2 down, it is needed)
+	c.kill(2)
+	if _, err := b.Append(ctx, ev("b2", "b3")); err != nil {
+		t.Fatal(err)
+	}
+	all := []string{"a0", "b1", "b2", "b3"}
+	for from := range len(all) + 1 {
+		got, err := b.Read(ctx, uint64(from), 1<<20)
+		if err != nil {
+			t.Fatalf("from %d: %v", from, err)
+		}
+		var read []string
+		for i, e := range got {
+			if e.Seq != uint64(from+i) {
+				t.Fatalf("from %d: event %d at %d", from, i, e.Seq)
+			}
+			read = append(read, string(e.Payload))
+		}
+		if !slices.Equal(read, all[from:]) {
+			t.Fatalf("from %d: %q", from, read)
+		}
+	}
+}
+
+// Why: a refusal of the request (the gateway's "forbidden") is said as itself, as a takeover's
+// is, not as an append no majority took; and leaves the owner to take over again.
+func TestARefusedAppendIsSaidAsTheRefusal(t *testing.T) {
+	var shut atomic.Bool
+	door := func(a *acceptor) func(map[string]json.RawMessage) (byte, []byte) {
+		return func(req map[string]json.RawMessage) (byte, []byte) {
+			if shut.Load() {
+				return kindError, []byte("forbidden: an owned stream, through the gateway")
+			}
+			return a.answer(req)
+		}
+	}
+	cl := ownedClient(t, fakeOwned(t, 2, door(&acceptor{})), fakeOwned(t, 2, door(&acceptor{})))
+	o, err := cl.Own(context.Background(), "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shut.Store(true)
+	_, err = o.Append(context.Background(), []OwnedEvent{{1, []byte("a")}})
+	if err == nil || !strings.Contains(err.Error(), "forbidden: an owned stream") {
+		t.Fatalf("%v", err)
+	}
+	// (a node that did not refuse it may hold it: its outcome is not known)
+	shut.Store(false)
+	_, err = o.Append(context.Background(), []OwnedEvent{{1, []byte("b")}})
+	if err == nil || !strings.Contains(err.Error(), "take over again") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// Why: a node's refusal does not undo a batch a majority took: the append is acknowledged (a
+// caller told otherwise takes over and writes the events twice).
+func TestAnAppendAMajorityTookIsAcknowledgedThoughANodeRefusedIt(t *testing.T) {
+	var shut atomic.Bool
+	refusing := &acceptor{}
+	door := func(req map[string]json.RawMessage) (byte, []byte) {
+		if shut.Load() {
+			return kindError, []byte("forbidden: an owned stream, through the gateway")
+		}
+		return refusing.answer(req)
+	}
+	ok1, ok2 := &acceptor{}, &acceptor{}
+	cl := ownedClient(t, fakeOwned(t, 3, ok1.answer), fakeOwned(t, 3, ok2.answer), fakeOwned(t, 3, door))
+	o, err := cl.Own(context.Background(), "acme/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shut.Store(true)
+	if seq, err := o.Append(context.Background(), []OwnedEvent{{1, []byte("a")}}); err != nil || seq != 0 {
+		t.Fatalf("%d %v", seq, err)
+	}
+	if seq, err := o.Append(context.Background(), []OwnedEvent{{1, []byte("b")}}); err != nil || seq != 1 {
+		t.Fatalf("%d %v", seq, err)
+	}
+}
+
+// Why: a node that says it took part of a batch it was sent holds less than the batch's end
+// (Rust's sync: `h >= end`); counting that as progress has the owner tell it, at its next
+// fetch, that the rest of the batch went with retention, and it then drops events the log holds.
+func TestANodeThatTakesPartOfABatchIsNotSynced(t *testing.T) {
+	b, err := encodeBatch(logID{"acme/s", ownerWriter, 1}, 0,
+		[]pending{{time: 1, payload: []byte("x")}, {time: 2, payload: []byte("y")}, {time: 3, payload: []byte("z")}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := func(req map[string]json.RawMessage) (byte, []byte) {
+		if string(req["op"]) == `"fetch_log"` {
+			out := binary.LittleEndian.AppendUint32(nil, uint32(len(b)))
+			return kindBatches, append(out, b...)
+		}
+		return kindControlResp, []byte(`{"op":"copy","fence":2,"log":[[1,0]],"held":3}`)
+	}
+	var mu sync.Mutex
+	var gone []string
+	partial := func(req map[string]json.RawMessage) (byte, []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		held := 0
+		if g, ok := req["gone"]; ok {
+			gone = append(gone, string(g))
+			held = 3
+		} else if _, ok := req["batch"]; ok {
+			held = 1
+		}
+		return kindControlResp, fmt.Appendf(nil, `{"op":"copy","fence":2,"log":[],"held":%d}`, held)
+	}
+	cl := ownedClient(t, fakeOwned(t, 3, source), fakeOwned(t, 3, partial), fakeOwned(t, 3, partial))
+	if _, err := cl.Takeover(context.Background(), "acme/s", 2); err == nil {
+		t.Fatal("synced on nodes that took part of a batch")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gone) > 0 {
+		t.Fatalf("told gone %v", gone)
 	}
 }
