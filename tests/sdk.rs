@@ -1,11 +1,11 @@
 //! The SDK against real nodes: clusters of the published node image (`testkit`), 3 to 5 nodes,
-//! some started late. Ported from fiber's `crates/client/tests/sdk.rs`, the same tests, the
+//! some started late. Ported from precog's `crates/client/tests/sdk.rs`, the same tests, the
 //! nodes in containers instead of in the test's process.
 
 // (it runs on the real clock: the seam is the crate's own code)
 #![allow(clippy::disallowed_methods)]
-use fiber_client::testkit::{Cluster, NeedsEnterprise, Options};
-use fiber_client::{Client, Event, Start};
+use precog_client::testkit::{Cluster, NeedsEnterprise, Options};
+use precog_client::{Client, Event, Start};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -16,7 +16,7 @@ async fn cluster(up: &[u32]) -> Option<Cluster> {
 }
 
 /// Nodes `up` of `n`, each in its own failure domain. A node started later (`start`) is empty
-/// and does no repair within the test, as fiber's own tests start one. None on the Community
+/// and does no repair within the test, as precog's own tests start one. None on the Community
 /// node, which refuses a cluster (`skipped`).
 async fn cluster_of(n: usize, up: &[u32]) -> Option<Cluster> {
     match try_cluster(n, up).await {
@@ -130,7 +130,7 @@ async fn replicas_publish_the_same_events_and_a_reader_sees_each_once_in_writer_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_at_a_log_it_names_continues_it_and_its_retry_is_a_duplicate() {
-    // a caller that keeps a writer log's identity itself (fiber's HTTP door, under a
+    // a caller that keeps a writer log's identity itself (precog's HTTP door, under a
     // client's key) sends the log's next events from another process
     let c = any_cluster().await;
     let client = Client::connect(&c.nodes, "tok").unwrap();
@@ -249,7 +249,7 @@ async fn a_client_commits_the_cursor_it_kept_not_how_far_its_reader_got() {
         .unwrap();
     let read = r.poll(1 << 20).await.unwrap();
     assert_eq!(read.len(), 20);
-    let mut uploaded = fiber_client::Cursor::new();
+    let mut uploaded = precog_client::Cursor::new();
     let log = r.cursor().keys().next().unwrap().clone();
     uploaded.insert(log.clone(), 10); // t0..t9 are durable; t10.. only read
     client
@@ -281,7 +281,7 @@ async fn a_new_group_can_start_at_a_time_and_compacted_state_is_served() {
     p.send(1, b"old", b"old");
     p.sync().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    let since = fiber_client::now_ms();
+    let since = precog_client::now_ms();
     p.send(2, b"new", b"new");
     p.sync().await.unwrap();
     let mut r = client
@@ -342,19 +342,19 @@ async fn a_producer_keeps_several_batches_in_flight_and_sync_waits_for_all() {
 #[test]
 fn dedup_ids_travel_as_8_byte_hashes() {
     assert_eq!(
-        fiber_client::dedup_key(b"binance-futures-p3-123456").len(),
+        precog_client::dedup_key(b"binance-futures-p3-123456").len(),
         8
     );
     assert_eq!(
-        fiber_client::dedup_key(b"a"),
-        fiber_client::dedup_key(b"a")
+        precog_client::dedup_key(b"a"),
+        precog_client::dedup_key(b"a")
     );
     assert_ne!(
-        fiber_client::dedup_key(b"a"),
-        fiber_client::dedup_key(b"b")
+        precog_client::dedup_key(b"a"),
+        precog_client::dedup_key(b"b")
     );
     assert!(
-        fiber_client::dedup_key(b"").is_empty(),
+        precog_client::dedup_key(b"").is_empty(),
         "no id: never deduplicated"
     );
 }
@@ -386,7 +386,7 @@ async fn producers_compress_by_default_and_readers_decompress() {
         }
     }
     assert_eq!(evs.len(), 200);
-    let bytes = c.metric(0, "fiber_bytes").unwrap() as u64;
+    let bytes = c.metric(0, "precog_bytes").unwrap() as u64;
     assert_eq!(
         evs.iter()
             .filter(|e| e.payload.starts_with(b"{\"exchange\""))
@@ -457,7 +457,7 @@ async fn the_end_of_a_stream_on_four_nodes_merges_enough_ends_to_meet_every_acke
         .map(|i| format!("raw.trades.{i}"))
         .filter(|s| xxhash_rust::xxh3::xxh3_64(s.as_bytes()) % 4 == 2)
         .find(|s| {
-            let its = fiber_client::placement::nodes_of(s, &nodes, 3);
+            let its = precog_client::placement::nodes_of(s, &nodes, 3);
             its.contains(&0) && its.contains(&1)
         })
         .unwrap();
@@ -520,7 +520,7 @@ mod props_nodes {
         (0..)
             .map(|i| format!("raw.trades.{i}"))
             .find(|s| {
-                let mut its = fiber_client::placement::nodes_of(s, &nodes, 3);
+                let mut its = precog_client::placement::nodes_of(s, &nodes, 3);
                 let first = its[0];
                 its.sort();
                 first == want[0]
@@ -564,13 +564,13 @@ mod props_nodes {
 
     /// What every node of the cluster passed on to another, in all.
     fn forwarded(c: &Cluster) -> u64 {
-        metric(c, "fiber_forwarded_total")
+        metric(c, "precog_forwarded_total")
     }
 
     /// The control requests the cluster's nodes took from clients: reads, and where a stream
     /// is. No append, and nothing a peer asks.
     fn asked(c: &Cluster) -> u64 {
-        metric(c, "fiber_token_requests_total{token=\"*\"}")
+        metric(c, "precog_token_requests_total{token=\"*\"}")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -67,7 +67,7 @@ impl std::fmt::Display for Addr {
 }
 
 /// The CAs a `tls://` address is checked against.
-/// Limitation: one trust store a process; per client if one process ever talks to two clusters
+/// ponytail: one trust store a process; per client if one process ever talks to two clusters
 /// with different CAs.
 static TRUST: RwLock<Option<Arc<rustls::ClientConfig>>> = RwLock::new(None);
 
@@ -218,17 +218,17 @@ mod tests {
     fn addresses_are_ip_or_dns_names_with_a_port() {
         for ok in [
             "tcp://127.0.0.1:7001",
-            "tcp://fiber-1.fiber.streams.svc.cluster.local:7000",
+            "tcp://precog-1.precog.streams.svc.cluster.local:7000",
             "tcp://[::1]:7000",
         ] {
             let a: Addr = ok.parse().unwrap();
             assert_eq!(a.to_string(), ok);
         }
-        let secure: Addr = "tls://fiber-1.example:7000".parse().unwrap();
-        assert_eq!((secure.is_tls(), secure.host()), (true, "fiber-1.example"));
+        let secure: Addr = "tls://precog-1.example:7000".parse().unwrap();
+        assert_eq!((secure.is_tls(), secure.host()), (true, "precog-1.example"));
         assert_eq!("tls://[::1]:7000".parse::<Addr>().unwrap().host(), "::1");
         for bad in [
-            "tcp://fiber-1",
+            "tcp://precog-1",
             "tcp://host:port",
             "tcp://:7000",
             "udp://1.2.3.4:5",

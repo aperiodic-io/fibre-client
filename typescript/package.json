@@ -1,0 +1,15 @@
+{
+  "name": "precog",
+  "version": "0.1.0",
+  "description": "Client of a Precog service's HTTP door: append, read, tail, delete, list, usage; Vercel's resumable streams without Redis",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./resumable-stream": { "types": "./resumable-stream.d.ts", "default": "./resumable-stream.js" }
+  },
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "codec.js", "codec.wasm", "resumable-stream.js", "resumable-stream.d.ts"],
+  "engines": { "node": ">=20.16" },
+  "scripts": { "prepack": "../codec/build.sh", "test": "node --test test/client.test.js test/model.test.js test/codec.test.js test/resumable-stream.test.js test/mailbox.test.js test/fork.test.js test/control.test.js" }
+}

@@ -249,14 +249,15 @@ impl Batch {
     /// The length a compressed batch's block decompresses to, from its header alone (0 for one
     /// that is not compressed, or too short to say): what a node decompressing it holds in
     /// memory. `parse` checks it against the events' lengths and bounds it (4 x
-    /// `MAX_BATCH_BYTES`).
+    /// `MAX_BATCH_BYTES`); read before `parse`, it is clamped to that bound, so a header
+    /// claiming more is charged no more than the most `parse` would take.
     pub fn raw_len_of(bytes: &[u8]) -> usize {
         // (magic, stream, writer, epoch, first seq, count, identity)
         let names = Batch::stream_of(bytes).zip(Batch::writer_of(bytes));
         let at = names.map_or(usize::MAX, |(s, w)| 4 + 2 + s.len() + 2 + w.len() + 24);
         match bytes.get(at..at.saturating_add(4)) {
             Some(n) if bytes.starts_with(BATCH_MAGIC_Z) => {
-                u32::from_le_bytes(n.try_into().unwrap()) as usize
+                (u32::from_le_bytes(n.try_into().unwrap()) as usize).min(MAX_BATCH_BYTES * 4)
             }
             _ => 0,
         }
@@ -619,7 +620,7 @@ impl Batch {
 
     /// Whether its events read: a compressed block that does not decompress to its length is
     /// an error (parsing does not decompress). A node refuses such a batch from a client
-    /// before it acknowledges it: the CRC covers the block, so only a broken or
+    /// before it acknowledges it (precog#206): the CRC covers the block, so only a broken or
     /// hostile producer makes one, and stored it would be acknowledged and unreadable.
     pub fn readable(&self) -> Result<()> {
         match self.z {
@@ -692,14 +693,15 @@ pub enum Kind {
     Error = 7,
     /// Response to `Control::Fetch`: repeated `u32 len | batch`.
     Batches = 8,
-    /// Open a live subscription (JSON `Subscribe`); answered by `Push` frames
-    /// carrying the subscription's req_id, each one raw batch.
+    /// Open a live feed of one stream from a cursor (JSON `Subscribe`); answered by `Push`
+    /// frames carrying its req_id, each one raw batch (the first empty: the feed is open), or
+    /// by an `Error` (one without a stream and a cursor is refused, `PEER_PROTOCOL` 6).
     Subscribe = 9,
     Push = 10,
     /// A message of the control plane's log between two nodes (`consensus::Wire`), and its
     /// answer: only a peer sends one.
     Raft = 11,
-    /// A live feed of a set of streams, JSON `SubscribeMany`: sent first to open it, then on
+    /// A live feed of a set of streams (#273), JSON `SubscribeMany`: sent first to open it, then on
     /// its req_id to change the set. Each change is answered by `ControlResp` frames (JSON
     /// `FeedChanged`), in order with the feed's `Push` frames (one raw batch each, which names
     /// its stream): in parts, one from the node the feed is on for its own streams and one from
@@ -808,15 +810,20 @@ pub fn encode_replicate(origin: u32, batch: &Bytes) -> Bytes {
 /// answered with an empty body: 0.
 /// 1: `Kind::ReplicateMany`. 2: `Kind::AppendMany`. 3: an A/B standby's hash-only appends and
 /// their wants. 4: those removed (`Kind::HashOnly`, refused). 5: `ControlResp::Latest` says
-/// each value's order, always (a client merges several nodes' newest values by it).
+/// each value's order, always (a client merges several nodes' newest values by it). 6:
+/// `Kind::Subscribe` is a feed of one stream from a cursor alone (`Subscribe`): one without is
+/// refused. A node of 5 refuses such a request in turn (it asks for `from_start`), loudly, and
+/// its reader opens the feed on another node; all else it speaks the same, so a hello answer of
+/// 5 is still taken (`OLDEST_PEER_PROTOCOL`): a rollout crosses it (features/upgrade.feature).
 /// (A new control request is no new protocol: a node of a version before it refuses the
 /// request, an unknown op, and keeps the connection; see `Control::ScopeOf`.)
-pub const PEER_PROTOCOL: u32 = 5;
+pub const PEER_PROTOCOL: u32 = 6;
 
-/// The oldest peer protocol a node or a client takes (`peer_protocol`), the one before: a node
-/// of 4 speaks every kind this version sends, and its `Latest` answer, without the order, a
-/// client takes alone; so a cluster rolls from 4 to 5 a node at a time (features/upgrade.feature).
-pub const OLDEST_PEER_PROTOCOL: u32 = 4;
+/// The oldest peer protocol a node or a client takes (`peer_protocol`), the one before this
+/// one's: a node of 5 speaks every kind this version sends, and takes a feed's request of 6
+/// (`Subscribe` writes its `from_start`), so a cluster rolls from 5 to 6 a node at a time
+/// (features/upgrade.feature).
+pub const OLDEST_PEER_PROTOCOL: u32 = 5;
 
 /// A node whose hello answer says a peer protocol below `OLDEST_PEER_PROTOCOL` (`peer_protocol`).
 #[derive(Debug)]
@@ -849,7 +856,7 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
 /// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
 /// none empty.
 /// From any batches it can walk twice: a slice of them, or the replicates waiting for a frame,
-/// which keep their own batch (no vector of cloned handles first: an earlier change).
+/// which keep their own batch (no vector of cloned handles first: #431).
 pub fn encode_replicate_many<'a, I>(origin: u32, batches: I) -> Bytes
 where
     I: IntoIterator<Item = &'a Bytes>,
@@ -1077,19 +1084,53 @@ pub struct Hello {
     pub incarnation: Option<u64>,
 }
 
-/// Live subscription request.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A live feed of one stream from a reader's position (`Node::cursor_feed`): what a cursor read
+/// from it gives, then every batch after, per writer log in sequence. A reader that lost its
+/// feed opens one again, on any node, from the position after the last batch it received.
+/// There is no feed without a position (`PEER_PROTOCOL` 6): of every stream, or from a stream's
+/// start or from now by the node's log, it had nothing to resume from, and of every stream it
+/// was every tenant's. A reader from the start sends an empty cursor; from now, the cursor a
+/// `Control::CursorAt` at `u64::MAX` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Subscribe {
-    /// Only this stream (all streams if None).
-    pub stream: Option<String>,
-    /// Start from the node's first durable batch (`true`) or from now.
-    pub from_start: bool,
-    /// A feed of one stream from this position (`Node::cursor_feed`): what a cursor read from
-    /// it gives, then every batch after, per writer log in sequence. `from_start` is not
-    /// looked at. A reader that lost its feed opens one again, on any node, from the
-    /// position after the last batch it received.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<WireCursor>,
+    pub stream: String,
+    pub cursor: WireCursor,
+}
+
+/// Written with `from_start: false`, which a node of the protocol before (5) asks for and does
+/// not look at beside a cursor: a feed opened or carried through a node of this version reaches
+/// such a node as the same feed while a cluster rolls. ponytail: drop it once
+/// `OLDEST_PEER_PROTOCOL` is past 5.
+impl Serialize for Subscribe {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            stream: &'a str,
+            cursor: &'a WireCursor,
+            from_start: bool,
+        }
+        let (stream, cursor) = (&self.stream, &self.cursor);
+        Wire {
+            stream,
+            cursor,
+            from_start: false,
+        }
+        .serialize(s)
+    }
+}
+
+impl Subscribe {
+    /// A feed's request, or why not: one without a stream or a cursor (an older client's
+    /// `from_start`, a feed of every stream) is refused, saying what a feed needs.
+    pub fn decode(body: &[u8]) -> Result<Subscribe> {
+        serde_json::from_slice(body).map_err(|e| {
+            anyhow::anyhow!(
+                "a feed is of one stream from a cursor (`stream` and `cursor`; an empty cursor \
+                 is the stream's start): there is no feed of every stream or without a \
+                 position ({e})"
+            )
+        })
+    }
 }
 
 /// A change of a feed of several streams' set (`Kind::SubscribeMany`): the first opens it.
@@ -1174,6 +1215,14 @@ pub enum Control {
     Latest {
         stream: String,
     },
+    /// One event of an extents stream, rebuilt by the node (`Node::read_event`): the event
+    /// whose first stored event has sequence `seq` in `log`. Answered as `Kind::Batches`
+    /// holding the event's bytes and nothing else, or as `ControlResp::Event`.
+    #[cfg(feature = "agents")]
+    ReadEvent {
+        log: LogId,
+        seq: u64,
+    },
     /// Deletes the stream: every writer log of it there is, on every node, for good
     /// (`Node::delete_stream`). Answered with the epoch it is deleted below: a writer of a new
     /// stream of that name needs an epoch at or above it.
@@ -1181,7 +1230,7 @@ pub enum Control {
         stream: String,
     },
     /// `Delete` by the stream's owner of `epoch`, fenced at it (a Durable Streams stream
-    /// expired: `fiber_gateway::durable`): refused, deleting nothing, if a node of the stream
+    /// expired: `precog_gateway::durable`): refused, deleting nothing, if a node of the stream
     /// has promised a newer owner (`Refused::Fenced`, with its epoch); else answered as
     /// `Delete` is. A node of a release before it refuses the request, so it is never served
     /// as an unfenced delete.
@@ -1303,7 +1352,7 @@ pub enum Control {
         stream: String,
         epoch: u64,
         log: Vec<(u64, u64)>,
-        /// Limitation: a batch in JSON is an array of numbers; a binary frame if owned appends'
+        /// ponytail: a batch in JSON is an array of numbers; a binary frame if owned appends'
         /// bytes on the wire come to matter
         #[serde(default)]
         batch: Option<Vec<u8>>,
@@ -1416,8 +1465,8 @@ pub enum ControlResp {
         entries: Vec<(Vec<u8>, Vec<u8>)>,
         /// Each entry's order, the node keeps its newest by: (time, writer, epoch, seq). A
         /// client merges more than one node's answer by it (crates/models/src/latest.rs). Always
-        /// sent from peer protocol 5; read as none from a node of 4 (`OLDEST_PEER_PROTOCOL`),
-        /// whose answer a client takes alone, during an upgrade.
+        /// sent from peer protocol 5; read as none from a node of 4, taken while
+        /// `OLDEST_PEER_PROTOCOL` was 4, whose answer a client took alone during an upgrade.
         #[serde(default)]
         order: Vec<(u64, String, u64, u64)>,
         /// The node's floor of the stream (`Store::floor`): its delete took every writer log
@@ -1466,7 +1515,7 @@ pub enum ControlResp {
         nodes: Vec<Member>,
         /// The node's dedup window and its cap of ids per stream (`dedup_window_ms`,
         /// `dedup_max_entries`), if it keeps one: a consumer keeps the ids it delivered for as
-        /// long (crates/models/src/dedup_read.rs). A node of a version without it says
+        /// long (#526, crates/models/src/dedup_read.rs). A node of a version without it says
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup: Option<(u64, u64)>,
@@ -1489,6 +1538,12 @@ pub enum ControlResp {
     },
     Lacks {
         seqs: Vec<u64>,
+    },
+    /// No event for a `ReadEvent`. `gone`: retention took it or its arena's start, for
+    /// good; else this node does not hold all of it (another may).
+    #[cfg(feature = "agents")]
+    Event {
+        gone: bool,
     },
     /// A node's copy of an owned stream (`Control::Promise`, `Own`, `Owned`): its fence, its
     /// log's runs, and how far it holds the log without a gap. `refused`: why it refused the
@@ -1570,7 +1625,7 @@ impl ControlResp {
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
-/// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
+/// asks for by the request's `format`. An ask for another (a node before it asked for JSON, #356)
 /// is refused, and so is an answer in JSON (`Inventory::decode`).
 pub const INVENTORY_FORMAT: u8 = 1;
 const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
@@ -2085,6 +2140,19 @@ mod props {
             let _ = Batch::raw_len_of(&junk);
         }
 
+        /// Why: the node charges a client this length before `parse` bounds it. A header
+        /// that claims more than `parse` takes (a 100-byte frame saying 4 GiB) is charged no
+        /// more than the bound, not the client meter whole, stalling other clients until
+        /// `parse` refuses it.
+        #[test]
+        fn a_claimed_raw_length_is_never_charged_past_what_parse_takes(claim in any::<u32>()) {
+            let log = LogId { stream: "s".into(), writer: "w".into(), epoch: 1 };
+            let mut b = Batch::encode_compressed(&log, 0, &[(1, &b""[..], &b"x"[..])]).unwrap().to_vec();
+            let at = 4 + 2 + 1 + 2 + 1 + 24;
+            b[at..at + 4].copy_from_slice(&claim.to_le_bytes());
+            prop_assert_eq!(Batch::raw_len_of(&b), (claim as usize).min(MAX_BATCH_BYTES * 4));
+        }
+
         /// Why: batch identity is what a retry is matched by on every node, and a dedup
         /// rewrite (`without`) keeps it. Its header says 0 for "my own CRC", so a batch whose
         /// own CRC is 0 (1 in 2^32) and lost an event to dedup was named by its rewrite's CRC
@@ -2177,8 +2245,8 @@ mod props {
         assert!(serde_json::from_slice::<Control>(unknown).is_err());
     }
 
-    /// Why: a node built without `agents` (the design notes §4.3) uses this crate so, and it
-    /// serves beside a Fiber node as a peer. `Control` is tagged by variant name, so taking
+    /// Why: a node built without `agents` (docs/BRAND-SPLIT.md §4.3) uses this crate so, and it
+    /// serves beside a Precog node as a peer. `Control` is tagged by variant name, so taking
     /// the agent requests out must leave every shared request's bytes as they are, with the
     /// feature on and off; and a node without them refuses one as an unknown request, never
     /// reads it as another.
@@ -2222,6 +2290,9 @@ mod props {
             assert_eq!(back.unwrap(), json);
         }
         let agents = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
+        #[cfg(feature = "agents")]
+        serde_json::from_str::<Control>(agents).unwrap();
+        #[cfg(not(feature = "agents"))]
         serde_json::from_str::<Control>(agents).unwrap_err();
     }
 
@@ -2328,8 +2399,9 @@ mod props {
         /// append (kind 15) reads as `Kind::HashOnly`, which a node refuses by name on its
         /// req_id, never as an append nor as an unknown kind that closes the connection; the
         /// node's old answer to it, a want (16), is reserved, never another kind; every other byte reads as the kind
-        /// it was or none. A node of protocol 3, which still served them, was a peer of 4 (a
-        /// cluster rolled to 4 a node at a time); from 5 the oldest taken is 4, the one before.
+        /// it was or none. A node of protocol 3, which still served them, was a peer all the
+        /// same while 4 was this one's (it rolled to 4 a node at a time); now the one before
+        /// this one's is (`OLDEST_PEER_PROTOCOL`).
         #[test]
         fn a_hash_only_append_reads_as_its_removed_kind_and_the_old_want_as_none(_x in 0u8..1) {
             // (every byte: a random one hits 15 in a run only now and then)
@@ -2343,8 +2415,9 @@ mod props {
                     (_, Err(e)) => prop_assert!(!(1..=14).contains(&v), "{}", e),
                 }
             }
-            prop_assert_eq!(peer_protocol(&4u32.to_le_bytes()).unwrap(), 4);
-            prop_assert!(peer_protocol(&3u32.to_le_bytes()).is_err());
+            prop_assert_eq!(OLDEST_PEER_PROTOCOL, PEER_PROTOCOL - 1);
+            prop_assert_eq!(peer_protocol(&OLDEST_PEER_PROTOCOL.to_le_bytes()).unwrap(), OLDEST_PEER_PROTOCOL);
+            prop_assert!(peer_protocol(&(OLDEST_PEER_PROTOCOL - 1).to_le_bytes()).is_err());
             prop_assert!(HASH_ONLY_REMOVED.contains("hash-only append") && HASH_ONLY_REMOVED.contains("removed"));
         }
 
@@ -2361,7 +2434,7 @@ mod props {
         }
 
         /// Why: the origin encodes a frame straight from the replicates waiting for it (their
-        /// batch and where its ack goes), without a vector of cloned handles first. The
+        /// batch and where its ack goes), without a vector of cloned handles first (#431). The
         /// peer reads the frame by its bytes, so they must be exactly those of the encoder before
         /// the change, kept here as the reference, for any batches.
         #[test]
@@ -2382,10 +2455,62 @@ mod props {
             prop_assert_eq!(&encode_replicate_many(origin, &batches)[..], &reference[..]);
         }
 
+        /// Why: a feed is of one stream from a cursor, and nothing else: one with a position
+        /// round-trips whatever else an older client sends beside it, and one without (every
+        /// stream, `from_start`, a stream and no cursor) is refused saying what a feed needs,
+        /// never taken as a feed of the node's log.
+        #[test]
+        fn a_feed_s_request_names_a_stream_and_a_cursor_or_is_refused(
+            stream in "[a-z/]{0,12}",
+            cursor in proptest::collection::vec(("[a-z]{1,4}", any::<u64>(), any::<u64>()), 0..4),
+            from_start in proptest::option::of(any::<bool>()),
+            drop in 0..3usize,
+        ) {
+            let sub = Subscribe { stream: stream.clone(), cursor: cursor.clone() };
+            let mut v = serde_json::to_value(&sub).unwrap();
+            if let Some(f) = from_start {
+                v["from_start"] = f.into();
+            }
+            prop_assert_eq!(Subscribe::decode(&serde_json::to_vec(&v).unwrap()).unwrap(), sub);
+            // without its stream, its cursor, or with no stream (a feed of every one)
+            match drop {
+                0 => { v.as_object_mut().unwrap().remove("stream"); }
+                1 => { v.as_object_mut().unwrap().remove("cursor"); }
+                _ => v["stream"] = serde_json::Value::Null,
+            }
+            let e = Subscribe::decode(&serde_json::to_vec(&v).unwrap()).unwrap_err().to_string();
+            prop_assert!(e.starts_with("a feed is of one stream from a cursor"), "{}", e);
+        }
+
+        /// Why: a node of the protocol before (`OLDEST_PEER_PROTOCOL`) takes a feed's request
+        /// only with its `from_start`, which it does not look at when a cursor is given: a
+        /// request of this version must read there as the same feed, or a reader (a client, a
+        /// gateway, a node carrying the feed) upgraded before the stream's node is refused
+        /// every feed while a cluster rolls.
+        #[test]
+        fn a_feed_s_request_reads_as_the_same_feed_on_a_node_of_the_protocol_before(
+            stream in "[a-z/]{0,12}",
+            cursor in proptest::collection::vec(("[a-z]{1,4}", any::<u64>(), any::<u64>()), 0..4),
+        ) {
+            /// `Subscribe` as a node of protocol 5 reads it.
+            #[derive(Deserialize)]
+            struct Before {
+                stream: Option<String>,
+                from_start: bool,
+                #[serde(default)]
+                cursor: Option<WireCursor>,
+            }
+            let sub = Subscribe { stream: stream.clone(), cursor: cursor.clone() };
+            let before: Before = serde_json::from_slice(&serde_json::to_vec(&sub).unwrap()).unwrap();
+            prop_assert_eq!(before.stream, Some(stream));
+            prop_assert_eq!(before.cursor, Some(cursor));
+            prop_assert!(!before.from_start);
+        }
+
         /// Why: from peer protocol 5 a node answers `Latest` with each value's order, always,
         /// an answer of no entries too: a client merges more than one node's newest values by
-        /// it (crates/models/src/latest.rs), and takes an answer without it only from a node of
-        /// 4, the protocol before, during an upgrade; a node of 3 is refused.
+        /// it (crates/models/src/latest.rs); an answer without it (a node before 5) reads with
+        /// no order, and every node taken now is of 5 or later (`OLDEST_PEER_PROTOCOL`).
         #[test]
         fn a_latest_answer_always_says_its_order_from_protocol_5(n in 0usize..3) {
             let r = ControlResp::Latest {
@@ -2398,14 +2523,13 @@ mod props {
             let old: ControlResp = serde_json::from_str(r#"{"op":"latest","entries":[]}"#).unwrap();
             let none = matches!(old, ControlResp::Latest { order, .. } if order.is_empty());
             prop_assert!(none, "an answer of protocol 4 reads with no order");
-            prop_assert_eq!((PEER_PROTOCOL, OLDEST_PEER_PROTOCOL), (5, 4));
-            prop_assert_eq!(peer_protocol(&4u32.to_le_bytes()).unwrap(), 4);
-            prop_assert!(peer_protocol(&3u32.to_le_bytes()).is_err());
+            prop_assert!(OLDEST_PEER_PROTOCOL >= 5);
         }
 
         /// Why: a node of a peer protocol below this one's (an empty hello answer: none) closes
         /// the connection on a frame it does not know, failing every request on it. A hello
-        /// answer says its protocol, taken from this one's on and refused below it, naming it.
+        /// answer says its protocol, taken from the oldest one still spoken to on and refused below
+        /// it, naming it.
         #[test]
         fn a_hello_answer_says_its_peer_protocol_and_one_below_this_one_s_is_refused(v in any::<u32>()) {
             match peer_protocol(&v.to_le_bytes()) {

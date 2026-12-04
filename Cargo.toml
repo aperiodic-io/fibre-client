@@ -1,14 +1,15 @@
 [package]
-name = "fiber-client"
+name = "precog-client"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Rust SDK for Fiber: producers with dedup keys, readers with cursors valid on every node"
-repository = "https://github.com/aperiodic-io/fiber-client"
+description = "Rust SDK for Precog: producers with dedup keys, readers with cursors valid on every node"
+repository = "https://github.com/aperiodic-io/precog-client"
 rust-version = "1.90"
 
 [dependencies]
-fiber-wire = { path = "wire", default-features = false }
+precog-extents = { path = "extents", optional = true }
+precog-wire = { path = "wire", default-features = false }
 anyhow = "1"
 bytes = "1"
 serde_json = "1"
@@ -16,8 +17,11 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "ma
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [features]
-default = []
-# A Fiber cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
+default = ["agents"]
+# Agent sessions (docs/BRAND-SPLIT.md §4.2): context extents and every item marked
+# `cfg(feature = "agents")`. Off, the crate has no agent code: an agent setting or request is refused.
+agents = ["precog-wire/agents", "dep:precog-extents"]
+# A Precog cluster in Docker for tests (`testkit`): the published node image, nodes stopped and
 # started at will.
 testkit = []
 
@@ -40,6 +44,15 @@ required-features = ["testkit"]
 name = "smoke"
 required-features = ["testkit"]
 
+# (the extents codec's workloads: agents only)
+[[example]]
+name = "sessions"
+required-features = ["agents"]
+
+[[example]]
+name = "transit"
+required-features = ["agents"]
+
 
 [lints.rust]
 unsafe_code = "deny"
@@ -50,4 +63,4 @@ todo = "deny"
 unimplemented = "deny"
 
 [workspace]
-exclude = ["wire"]
+exclude = ["codec", "extents", "wire"]

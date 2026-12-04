@@ -1,19 +1,23 @@
 [package]
-name = "fiber-wire"
-description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by fiber-cluster and fiber-client"
+name = "precog-wire"
+description = "Wire protocol, RPC framing, TLS transport, placement, chunking and low-level client shared by precog-cluster and precog-client"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/aperiodic-io/fiber-core"
+repository = "https://github.com/aperiodic-io/precog-core"
 version = "0.1.0"
 rust-version = "1.90"
 
 [features]
-default = []
+default = ["agents"]
+# Agent sessions (docs/BRAND-SPLIT.md §4.2): context extents and every item marked
+# `cfg(feature = "agents")`. Off, the crate has no agent code: an agent setting or request is refused.
+agents = ["dep:precog-extents"]
 # The simulation's sockets (`transport`): dev-only, for `crates/cluster/tests/sim.rs`.
 sim = ["dep:turmoil"]
 
 [dependencies]
 turmoil = { version = "0.7.2", optional = true }
+precog-extents = { path = "../extents", optional = true }
 anyhow = "1"
 bytes = "1"
 crc32c = "0.6"
@@ -28,6 +32,7 @@ tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+precog-extents = { path = "../extents", features = ["sessions"] }
 proptest = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
