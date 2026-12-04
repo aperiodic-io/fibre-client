@@ -1,15 +1,15 @@
 //! Model-based test of the whole path (SDK, mesh client, RPC, node, store, WAL) on a 3-node
-//! cluster of the published node image (`testkit`). Ported from precog's
+//! cluster of the published node image (`testkit`). Ported from fiber's
 //! `crates/client/tests/model.rs`, the same models, with one difference: a node that joins
-//! repairs on its own (every 200 ms, waited for), where precog's in-process test ran its
-//! repair pass and checked it. The repair itself is precog's to test, not the client's: two producer replicas send the same events with dedup ids,
+//! repairs on its own (every 200 ms, waited for), where fiber's in-process test ran its
+//! repair pass and checked it. The repair itself is fiber's to test, not the client's: two producer replicas send the same events with dedup ids,
 //! a compacted stream takes puts, and readers read from the beginning, resume from a committed
 //! position, start at the end and ask for the latest values, against a model of what was acked,
 //! with one node down from the start until it joins and repairs.
 
 mod model {
-    use precog_client::testkit;
-    use precog_client::{Client, Event, Start};
+    use fiber_client::testkit;
+    use fiber_client::{Client, Event, Start};
     use proptest::prelude::*;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
@@ -94,7 +94,7 @@ mod model {
     /// A commit, asked again until it is acknowledged, as a caller does: the test's peers
     /// time out after 300 ms, and on a busy machine a replicate of the position can take
     /// longer (the commit is then not acknowledged; committing the same position again is).
-    async fn commit(c: &precog_client::Consumer) {
+    async fn commit(c: &fiber_client::Consumer) {
         let mut r = c.commit().await;
         for _ in 0..50 {
             if r.is_ok() {
@@ -106,7 +106,7 @@ mod model {
         r.unwrap();
     }
 
-    async fn drain(c: &mut precog_client::Consumer) -> Vec<Event> {
+    async fn drain(c: &mut fiber_client::Consumer) -> Vec<Event> {
         let mut out = vec![];
         loop {
             let evs = c.poll(4096).await.unwrap();
@@ -305,7 +305,7 @@ mod model {
     }
 
     /// Why: a put is acknowledged once two of the three nodes hold it, so the newest values
-    /// must hold every acknowledged put whichever node is without it (CI run 47244843651, #664:
+    /// must hold every acknowledged put whichever node is without it (CI run 47244843651, an earlier change:
     /// `latest` asked one node, one a put had not reached yet, and missed it). Each node in turn
     /// is stopped while a put is acknowledged on the others, and started again with no repair
     /// pass, then the newest values asked.
@@ -423,7 +423,7 @@ mod model {
         );
         // not chunked: the stored events, each with its tag
         let raw = drain(&mut client.consumer_at("big", Default::default())).await;
-        let cut = sizes.iter().any(|&n| n > precog_client::CHUNK_BYTES);
+        let cut = sizes.iter().any(|&n| n > fiber_client::CHUNK_BYTES);
         prop_assert_eq!(raw.len() > sizes.len(), cut);
         prop_assert!(raw.iter().all(|e| e.payload[0] <= 3));
         Ok(())
@@ -520,553 +520,21 @@ mod model {
         }
     }
 
-    #[cfg(feature = "agents")]
-    /// The requests of an agent's session, from `steps` of (kind, new bytes): each request is
-    /// the conversation so far and a new message; now and then the oldest message is dropped,
-    /// or the request is another one altogether.
-    fn session(steps: &[(u8, usize)]) -> Vec<Vec<u8>> {
-        let mut x = 0x2545_F491_4F6C_DD1Du64;
-        let mut msgs: Vec<Vec<u8>> = vec![];
-        (steps.iter().enumerate())
-            .map(|(i, &(kind, n))| {
-                let mut msg = vec![0u8; n];
-                for b in &mut msg {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    *b = x as u8;
-                }
-                match kind {
-                    0 => return msg,
-                    1 if !msgs.is_empty() => drop(msgs.remove(0)),
-                    _ => {}
-                }
-                msgs.push(msg);
-                let head = format!("{{\"call\":{i},\"system\":\"you are an agent\",\"messages\":[");
-                [head.as_bytes(), &msgs.concat(), b"]}"].concat()
-            })
-            .collect()
-    }
 
-    #[cfg(feature = "agents")]
-    fn payloads(evs: Vec<Event>) -> Vec<Vec<u8>> {
-        evs.into_iter().map(|e| e.payload.to_vec()).collect()
-    }
 
-    #[cfg(feature = "agents")]
-    /// Why: an agent's requests repeat the conversation so far, and with extents on the stream
-    /// holds what each adds. Through the SDK on a cluster, with a node down or not, whatever
-    /// the session does and wherever the producer's limits start a new arena, a reader gets
-    /// every request back whole, once and in order: from the beginning, from a position it
-    /// committed anywhere (it goes back to its arena's start by itself), and from the end
-    /// while the session goes on. A reader without the mode sees what is stored.
-    async fn extents(
-        down: Option<usize>,
-        steps: Vec<(u8, usize)>,
-        limits: (u32, usize),
-        polls: usize,
-        later: usize,
-    ) -> Result<(), TestCaseError> {
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), down).await else {
-            return Ok(());
-        };
-        let client = Client::connect(&c.addrs, "tok").unwrap();
-        let want = session(&steps);
-        let later = later.min(want.len());
-        let mut p = client.producer("acme/session", "agent");
-        p.set_extents(Some(precog_client::extents::Extents {
-            reset_events: limits.0,
-            arena_bytes: limits.1,
-        }));
-        for (i, e) in want[..want.len() - later].iter().enumerate() {
-            p.send(i as u64, &[], e);
-            if i % 3 == 2 {
-                p.flush().await.unwrap(); // several batches in flight
-            }
-        }
-        p.sync().await.unwrap();
-        prop_assert!(
-            p.extent_bytes()
-                <= 3 * (limits.1 + want.iter().map(|e| e.len()).max().unwrap_or(0)) + 4096
-        );
-        let mut tail = client
-            .consumer("acme/session", "tail", Start::End)
-            .await
-            .unwrap();
-        tail.set_extents(true);
-        prop_assert!(drain(&mut tail).await.is_empty(), "events past the end");
-        for (i, e) in want.iter().enumerate().skip(want.len() - later) {
-            p.send(i as u64, &[], e);
-        }
-        p.sync().await.unwrap();
-        let got = payloads(drain(&mut tail).await);
-        prop_assert!(
-            got == want[want.len() - later..],
-            "{} events after the end",
-            got.len()
-        );
 
-        let mut all = client
-            .consumer("acme/session", "g", Start::Beginning)
-            .await
-            .unwrap();
-        all.set_extents(true);
-        let events = drain(&mut all).await;
-        // one event alone, rebuilt by a node, for a reader that holds nothing
-        for e in events.iter().rev().step_by(4) {
-            let one = client
-                .event("acme/session", &e.writer, e.epoch, e.seq)
-                .await
-                .unwrap();
-            prop_assert!(one.as_ref() == Some(&e.payload), "event {} alone", e.seq);
-        }
-        let got = payloads(events);
-        prop_assert!(got == want, "{} events of {}", got.len(), want.len());
-        prop_assert_eq!(all.passed_over(), 0);
-        // a reader that stops after a few batches, commits, and another that resumes
-        let mut a = client
-            .consumer("acme/session", "h", Start::Beginning)
-            .await
-            .unwrap();
-        a.set_extents(true);
-        let mut first = vec![];
-        for _ in 0..polls {
-            first.extend(a.poll(1).await.unwrap());
-        }
-        commit(&a).await;
-        let or = Box::new(Start::End);
-        let mut b = client
-            .consumer("acme/session", "h", Start::Committed { or })
-            .await
-            .unwrap();
-        b.set_extents(true);
-        let both = payloads([first, drain(&mut b).await].concat());
-        prop_assert!(
-            both == want,
-            "{} events over the two readers, {} sent",
-            both.len(),
-            want.len()
-        );
-        // without the mode: the stored events, each a chunk tag and a version
-        let raw = drain(&mut client.consumer_at("acme/session", Default::default())).await;
-        prop_assert!(raw.len() >= want.len());
-        prop_assert!(raw.iter().all(|e| e.payload[0] <= 3));
-        Ok(())
-    }
 
-    #[cfg(feature = "agents")]
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(12))]
 
-        #[test]
-        fn an_extents_stream_reads_back_every_request_whole_from_anywhere(
-            down in prop::option::of(0usize..3),
-            steps in prop::collection::vec((prop_oneof![1 => Just(0u8), 2 => Just(1u8), 7 => Just(2u8)], 0usize..3_000), 1..30),
-            limits in (1u32..9, prop_oneof![0usize..40_000, Just(32 << 20)]),
-            polls in 0usize..6, later in 0usize..8,
-        ) {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-            rt.block_on(extents(down, steps, limits, polls, later))?;
-        }
-    }
 
-    #[cfg(feature = "agents")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_extents_stream_stores_a_session_s_context_once() {
-        // Why: this is what the mode is for. 60 requests of a conversation that grows by 2 KB
-        // hold 3.6 MB; the stream holds what each adds, and the conversation again where the
-        // producer let go of its arena (`park`, for a session gone idle).
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
-        let client = Client::connect(&c.addrs, "tok").unwrap();
-        let sent = session(&[(2, 2000); 60]);
-        let logical: usize = sent.iter().map(|e| e.len()).sum();
-        let mut p = client.producer("acme/session-1", "agent");
-        p.set_extents(Some(Default::default()));
-        for (i, e) in sent.iter().enumerate() {
-            if i == 40 {
-                assert!(p.extent_bytes() > 80_000, "the arena and the last request");
-                p.park();
-                assert_eq!(p.extent_bytes(), 0);
-            }
-            p.send(i as u64, b"", e);
-            p.sync().await.unwrap();
-        }
-        let mut r = client.consumer_at("acme/session-1", Default::default());
-        r.set_extents(true);
-        let got = drain(&mut r).await;
-        assert!(got.windows(2).all(|w| w[0].seq < w[1].seq));
-        assert_eq!(
-            got.last().unwrap().event_time_us,
-            59,
-            "an event keeps its time"
-        );
-        assert!(payloads(got) == sent);
-        // a reader that starts inside an arena, with the rest of the session in its first
-        // read: it goes back for the arena, and what else that read held of the log is read
-        // again after it
-        let mut some = client.consumer_at("acme/session-1", Default::default());
-        some.set_extents(true);
-        let n = some.poll(1).await.unwrap().len();
-        assert!((1..39).contains(&n), "{n}");
-        let mut late = client.consumer_at("acme/session-1", some.cursor().clone());
-        late.set_extents(true);
-        assert!(payloads(late.poll(4 << 20).await.unwrap()) == sent[n..]);
-        let mut plain = client.consumer_at("acme/session-1", Default::default());
-        let stored: usize = drain(&mut plain)
-            .await
-            .iter()
-            .map(|e| e.payload.len())
-            .sum();
-        assert!(
-            logical > 3_600_000 && stored * 15 < logical,
-            "{stored} of {logical}"
-        );
-        // a producer that is not of the mode holds nothing, and its `park` is nothing
-        let mut plain = client.producer("acme/plain", "agent");
-        plain.park();
-        assert_eq!(plain.extent_bytes(), 0);
-        assert_eq!(
-            r.passed_over() + client.consumer_at("x", Default::default()).passed_over(),
-            0
-        );
-    }
 
-    #[cfg(feature = "agents")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_read_rebuilds_about_a_budget_of_bytes_and_the_next_goes_on_from_its_cursor() {
-        // Why: `max_bytes` bounds the stored bytes a read looks at, and an event stored as a
-        // recipe of a few bytes rebuilds to megabytes: twelve sends of one 3 MB body are a few
-        // KB stored after the first, and a read that rebuilt them all would hold 36 MB (a
-        // tenant can make that gigabytes in a gateway). A read stops once it has rebuilt
-        // `POLL_REBUILT_BYTES`, and its cursor is right there: a reader that resumes from it
-        // gets the next event, none again and none passed over.
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
-        let client = Client::connect(&c.addrs, "tok").unwrap();
-        let body = large_payload(1, 3 << 20);
-        let mut p = client.producer("acme/big", "agent");
-        p.set_extents(Some(Default::default()));
-        for i in 0..12 {
-            p.send(i, b"", &body);
-            p.sync().await.unwrap();
-        }
-        let (mut times, mut pages) = (vec![], 0);
-        let mut r = client.consumer_at("acme/big", Default::default());
-        loop {
-            r.set_extents(true);
-            let page = r.poll(8 << 20).await.unwrap();
-            if page.is_empty() {
-                break;
-            }
-            let rebuilt: usize = page.iter().map(|e| e.payload.len()).sum();
-            assert!(
-                rebuilt < precog_client::POLL_REBUILT_BYTES + body.len(),
-                "a read rebuilt {rebuilt} bytes"
-            );
-            assert!(page.iter().all(|e| e.payload[..] == body[..]));
-            times.extend(page.iter().map(|e| e.event_time_us));
-            pages += 1;
-            // (a new reader at the cut: it goes back for the arena, and yields from the cut)
-            r = client.consumer_at("acme/big", r.cursor().clone());
-        }
-        assert_eq!(times, (0..12).collect::<Vec<u64>>());
-        assert!(pages >= 2, "{pages}");
-        // and a reader that keeps going sees the same, page after page
-        let mut r = client.consumer_at("acme/big", Default::default());
-        r.set_extents(true);
-        let all = drain(&mut r).await;
-        assert_eq!(all.len(), 12);
-        assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
-    }
 
-    #[cfg(feature = "agents")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_extents_producer_refuses_dedup_ids_and_puts_and_stops_after_a_failed_append() {
-        // Why: an event the broker drops (a dedup id seen before, a compacted key written again)
-        // takes with it bytes that later events name, so both are refused where they are sent.
-        // And after an append failed the producer has encoded events against bytes the stream
-        // may not hold, and the broker serves nothing of a writer log past a missing batch: the
-        // producer must stop, loudly (the Extents model in crates/models/src/client.rs), and a new producer's events
-        // must be readable.
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
-        let client = Client::connect(&c.addrs, "tok").unwrap();
-        let sent = session(&[(2, 2000); 12]);
-        let mut p = client.producer("acme/session-2", "agent");
-        p.set_extents(Some(Default::default()));
-        p.send(0, b"", &sent[0]);
-        p.send(1, b"an-id", &sent[1]);
-        let e = p.flush().await.unwrap_err().to_string();
-        assert!(
-            e.contains("acme/session-2/agent") && e.contains("no dedup ids"),
-            "{e}"
-        );
-        p.put(1, b"key", &sent[1]);
-        let e = p.sync().await.unwrap_err().to_string();
-        assert!(e.contains("not compacted"), "{e}");
-        p.send(1, b"", &vec![0; precog_client::MAX_EVENT_BYTES + 1]);
-        let e = p.sync().await.unwrap_err().to_string();
-        assert!(e.contains("is over"), "{e}");
-        for e in &sent[1..4] {
-            p.send(1, b"", e);
-        }
-        p.sync().await.unwrap(); // the refused events were not sent; the others are
-
-        // the stream is deleted under the producer: its next append is refused
-        assert!(client.delete("acme/session-2").await.unwrap() > 0);
-        p.send(4, b"", &sent[4]);
-        p.send(4, b"", &sent[5]);
-        let e = p.sync().await.unwrap_err().to_string();
-        assert!(
-            !e.contains("sends nothing more"),
-            "the append's own error: {e}"
-        );
-        p.send(5, b"", &sent[5]);
-        let e = p.sync().await.unwrap_err().to_string();
-        assert!(
-            e.contains("an append failed") && e.contains("sends nothing more"),
-            "{e}"
-        );
-        assert!(p.flush().await.is_err(), "and again");
-        assert!(!p.is_full(), "what it had buffered is gone");
-
-        // a new producer is a new writer log with its own arena
-        let mut p = client.producer("acme/session-2", "agent");
-        p.set_extents(Some(Default::default()));
-        for e in &sent[4..] {
-            p.send(9, b"", e);
-        }
-        p.sync().await.unwrap();
-        let mut r = client.consumer_at("acme/session-2", Default::default());
-        r.set_extents(true);
-        assert!(payloads(drain(&mut r).await) == sent[4..]);
-
-        // a reader of the mode on a stream that is not of it says so, once, and reads on
-        let mut plain = client.producer("acme/plain", "agent");
-        plain.send(0, b"", b"\x09not an extents event");
-        plain.sync().await.unwrap();
-        let mut r = client.consumer_at("acme/plain", Default::default());
-        r.set_extents(true);
-        assert!(r.poll(1 << 20).await.unwrap().is_empty());
-        let e = r.poll(1 << 20).await.unwrap_err().to_string();
-        assert!(e.contains("chunk tag 9"), "{e}");
-        assert!(r.poll(1 << 20).await.unwrap().is_empty(), "reported once");
-    }
-
-    #[cfg(feature = "agents")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_node_rebuilds_one_event_and_says_what_retention_took() {
-        // Why: a reader without the stream's arena (a debugger opening one request) asks a
-        // node for one event. It gets the event's bytes; `None` for an event retention took
-        // or took the arena's start of, for good, on a stream whose class keeps 150 KB; and an
-        // error, not an event, for what is not one: a sequence number inside an event, an
-        // event of another mode, an event larger than a frame. A node that is down is passed
-        // over (the ExtentsRead model in crates/models/src/extents.rs).
-        for down in [None, Some(0), Some(1), Some(2)] {
-            let dir = tempfile::tempdir().unwrap();
-            let Some(c) = Cluster::new(dir.path(), down).await else {
-                return;
-            };
-            let client = Client::connect(&c.addrs, "tok").unwrap();
-            // 40 requests of a conversation's last 5 messages of 8 KB, a new arena every 8:
-            // an arena is about 100 KB, the stream keeps 150 KB (a stream that keeps less than
-            // an arena keeps nothing a reader can rebuild)
-            let steps: Vec<(u8, usize)> = (0..40).map(|i| (1 + (i < 5) as u8, 8000)).collect();
-            let sent = session(&steps);
-            let mut p = client.producer("short/session", "agent");
-            p.set_extents(Some(precog_client::extents::Extents {
-                reset_events: 8,
-                ..Default::default()
-            }));
-            for (i, e) in sent.iter().enumerate() {
-                p.send(i as u64, b"", e);
-                p.sync().await.unwrap();
-            }
-            let mut r = client.consumer_at("short/session", Default::default());
-            r.set_extents(true);
-            let kept = drain(&mut r).await;
-            let first = sent.len() - kept.len();
-            assert!(
-                first >= 8 && kept.len() >= 8,
-                "{first} trimmed, {} kept",
-                kept.len()
-            );
-            assert_eq!(first % 8, 0, "a reader starts at a reset");
-            assert!(payloads(kept.clone()) == sent[first..]);
-            let (writer, epoch) = (kept[0].writer.clone(), kept[0].epoch);
-            let event = |seq: u64| client.event("short/session", &writer, epoch, seq);
-            // what a consumer yields, a node rebuilds; what retention took is gone
-            assert_eq!(
-                event(kept[5].seq).await.unwrap(),
-                Some(kept[5].payload.clone())
-            );
-            assert_eq!(event(0).await.unwrap(), None, "trimmed");
-            // an event the stream still holds whose arena's start is trimmed: gone as well
-            // (the consumer passed these over)
-            if r.passed_over() > 0 {
-                assert_eq!(event(kept[0].seq - 1).await.unwrap(), None, "an orphan");
-            }
-            // whichever node a stream's readers ask first, and whichever is down: every node
-            // is asked before the reader gives up (eight streams: every first node)
-            for i in 0..8 {
-                let name = format!("acme/one-{i}");
-                let mut p = client.producer(&name, "agent");
-                p.set_extents(Some(Default::default()));
-                p.send(0, b"", name.as_bytes());
-                p.sync().await.unwrap();
-                let e = drain(&mut client.consumer_at(&name, Default::default())).await;
-                let one = client.event(&name, "agent", e[0].epoch, 0).await.unwrap();
-                assert_eq!(
-                    one.as_deref(),
-                    Some(name.as_bytes()),
-                    "{name}, down: {down:?}"
-                );
-            }
-            // past the log's end: no node holds it
-            let e = event(10_000).await.unwrap_err();
-            assert!(
-                format!("{e:#}").contains("short/session/agent seq 10000"),
-                "{e:#}"
-            );
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
-        // (a node reads the 17 MiB before it refuses them: in a test build on a busy machine
-        // that took the 1.5 s a client gives a request by default)
-        let patient = std::time::Duration::from_secs(20);
-        let client = Client::connect_with_timeout(&c.addrs, "tok", patient).unwrap();
-        // a 17 MiB event: several stored events, and more than a frame holds
-        let large: Vec<u8> = (0..17usize << 20).map(|i| (i / 4093) as u8).collect();
-        let mut p = client.producer("acme/large", "agent");
-        p.set_extents(Some(Default::default()));
-        p.send(0, b"", &large);
-        p.send(1, b"", b"a small one after it");
-        p.sync().await.unwrap();
-        let mut r = client.consumer_at("acme/large", Default::default());
-        r.set_extents(true);
-        let got = drain(&mut r).await;
-        assert!(got.len() == 2 && got[0].payload[..] == large[..]);
-        let event = |seq: u64| client.event("acme/large", "agent", got[0].epoch, seq);
-        let e = format!("{:#}", event(0).await.unwrap_err());
-        assert!(e.contains("larger than a frame"), "{e}");
-        let e = format!("{:#}", event(1).await.unwrap_err());
-        assert!(e.contains("not the start of an event"), "{e}");
-        assert_eq!(
-            event(got[1].seq).await.unwrap().unwrap(),
-            "a small one after it"
-        );
-        // an event of a stream that is not of the mode
-        let mut plain = client.producer("acme/plain", "agent");
-        plain.set_chunked(true);
-        plain.send(0, b"", b"\x09a chunked event, no extents");
-        plain.sync().await.unwrap();
-        let e = client.event("acme/plain", "agent", 0, 0).await.unwrap_err();
-        assert!(format!("{e:#}").contains("acme/plain/agent seq 0"), "{e:#}");
-    }
-
-    #[cfg(feature = "agents")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn retention_inside_an_arena_is_passed_over_and_a_large_request_takes_several_batches() {
-        // Why: the broker trims an extents stream as any stream. A trim inside an arena
-        // leaves events whose arena's start is gone: a consumer must pass those over, count
-        // them, and yield the rest whole from the next reset (here a class that keeps
-        // 150 KB, arenas of about 100 KB). And a request over a batch must go as several
-        // batches, as a chunked producer's does: the mode includes chunking.
-        let dir = tempfile::tempdir().unwrap();
-        let Some(c) = Cluster::new(dir.path(), None).await else {
-            return;
-        };
-        let client = Client::connect(&c.addrs, "tok").unwrap();
-        let steps: Vec<(u8, usize)> = (0..40).map(|i| (1 + (i < 5) as u8, 8000)).collect();
-        let sent = session(&steps);
-        let mut p = client.producer("short/session", "agent");
-        p.set_extents(Some(precog_client::extents::Extents {
-            reset_events: 8,
-            ..Default::default()
-        }));
-        for (i, e) in sent.iter().enumerate() {
-            p.send(i as u64, b"", e);
-            p.sync().await.unwrap();
-        }
-        let mut r = client.consumer_at("short/session", Default::default());
-        r.set_extents(true);
-        let kept = payloads(drain(&mut r).await);
-        let first = sent.len() - kept.len();
-        assert!(
-            first >= 8 && kept.len() >= 8,
-            "{first} trimmed, {} kept",
-            kept.len()
-        );
-        assert_eq!(first % 8, 0, "a reader starts at a reset");
-        assert!(kept == sent[first..]);
-        assert!(
-            (1..8).contains(&r.passed_over()),
-            "{} passed over",
-            r.passed_over()
-        );
-
-        // 9 MiB that lz4 cannot shrink: more than the broker takes in one batch
-        let mut x = 7u64;
-        let large: Vec<u8> = (0..9usize << 20)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect();
-        let mut p = client.producer("acme/large", "agent");
-        p.set_extents(Some(Default::default()));
-        p.send(0, b"", &large);
-        p.sync().await.unwrap();
-        let mut r = client.consumer_at("acme/large", Default::default());
-        r.set_extents(true);
-        let got = drain(&mut r).await;
-        assert!(got.len() == 1 && got[0].payload[..] == large[..]);
-
-        // a reader that stops with chunks of a request in hand: its position is the
-        // request's start, not how far it has read, so the reader that resumes gets it whole
-        let mut p = client.producer("acme/resume", "agent");
-        p.set_extents(Some(Default::default()));
-        p.send(0, b"", b"a small request");
-        p.send(1, b"", &large[..3 << 20]);
-        p.sync().await.unwrap();
-        let mut a = client.consumer_at("acme/resume", Default::default());
-        a.set_extents(true);
-        let first = a.poll(1).await.unwrap();
-        assert_eq!(
-            first.len(),
-            1,
-            "the small one; the large one's first chunk came with it"
-        );
-        let at = a.cursor().clone();
-        assert_eq!(
-            at.values().copied().collect::<Vec<_>>(),
-            [1],
-            "at the large one's start"
-        );
-        let mut b = client.consumer_at("acme/resume", at);
-        b.set_extents(true);
-        let rest = drain(&mut b).await;
-        assert!(rest.len() == 1 && rest[0].payload[..] == large[..3 << 20]);
-    }
 
     /// Why: the SDK talks to nodes it does not run: one of another version, one that hangs.
     /// A node that answers a list with something else, or takes no feed, must be an error
     /// the caller reads, within the client's timeout: not a panic, and not a wait for ever.
     #[tokio::test]
     async fn a_node_that_answers_a_list_with_something_else_or_takes_no_feed_is_an_error() {
-        use precog_client::proto::{ControlResp, Frame, Kind};
+        use fiber_client::proto::{ControlResp, Frame, Kind};
         use tokio::io::AsyncWriteExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("tcp://{}", l.local_addr().unwrap());
@@ -1077,12 +545,12 @@ mod model {
                 tokio::spawn(async move {
                     let (mut r, mut w) = s.into_split();
                     let mut buf = bytes::BytesMut::new();
-                    while let Ok(Some(f)) = precog_client::rpc::read_frame(&mut r, &mut buf).await {
+                    while let Ok(Some(f)) = fiber_client::rpc::read_frame(&mut r, &mut buf).await {
                         let deleted = ControlResp::Deleted { epoch: 7 };
                         let (kind, body) = match f.kind {
                             Kind::Hello => (
                                 Kind::Ack,
-                                precog_client::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
+                                fiber_client::proto::PEER_PROTOCOL.to_le_bytes().to_vec(),
                             ),
                             Kind::Control => {
                                 (Kind::ControlResp, serde_json::to_vec(&deleted).unwrap())
@@ -1112,7 +580,7 @@ mod model {
 
     /// Every start of a producer is a new writer log. Starts at one event each, `n` of them,
     /// with `read` polling the stream every 64; the ids sent, in order.
-    async fn starts(client: &Client, n: usize, read: &mut precog_client::Consumer) -> Vec<String> {
+    async fn starts(client: &Client, n: usize, read: &mut fiber_client::Consumer) -> Vec<String> {
         let (mut sent, mut got) = (vec![], vec![]);
         for i in 0..n {
             let mut p = client.producer("churn", "crash-looping");
@@ -1133,14 +601,14 @@ mod model {
 
     /// Why: a reader's cursor named every writer log it read, and every producer start is a
     /// new one: past `MAX_CURSOR_LOGS` starts every node refused it, and the group took the
-    /// commit of it, so a reader resumed from there was refused too, for good (precog#131).
+    /// commit of it, so a reader resumed from there was refused too, for good.
     /// The epochs of a writer that a reader has read to their end fold into one entry of
     /// its cursor (the CursorBound model in crates/models/src/cursor.rs): it reads on past any number of starts, and
     /// so do a reader resumed from its commit and one from a cursor kept from before, longer
     /// than a node takes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reader_reads_on_past_more_writer_starts_than_a_cursor_names() {
-        use precog_client::proto::MAX_CURSOR_LOGS;
+        use fiber_client::proto::MAX_CURSOR_LOGS;
         let dir = tempfile::tempdir().unwrap();
         let Some(c) = Cluster::new(dir.path(), None).await else {
             return;

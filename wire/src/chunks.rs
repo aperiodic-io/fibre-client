@@ -3,7 +3,7 @@
 //! SDK cuts and reassembles them (`Producer::set_chunked`, `Consumer::set_chunked`); a node
 //! reassembles them to rebuild one event of an extents stream (`crate::extents::rebuild`).
 //!
-//! **Appendable messages** (#192) ride on the same tags: a producer begins an event before it
+//! **Appendable messages** ride on the same tags: a producer begins an event before it
 //! knows its end (a reply generated as it is read), appends to it as it is written, and commits or aborts it.
 //! Begin is a `FIRST` chunk, each append `MIDDLE` chunks, commit `LAST` chunks and abort one
 //! `ABORT` tag, all ordinary events of the producer's writer log (`tagged`), so there is no
@@ -26,8 +26,6 @@ use anyhow::{Result, bail};
 pub const CHUNK_BYTES: usize = 512 << 10;
 /// The largest event a chunked consumer puts back together (the codec's bound).
 pub const MAX_EVENT_BYTES: usize = 256 << 20;
-#[cfg(feature = "agents")]
-const _: () = assert!(MAX_EVENT_BYTES == precog_extents::MAX_EVENT_BYTES);
 
 /// The first byte of every event of a chunked stream: the event whole, or its first, a middle
 /// or its last chunk.

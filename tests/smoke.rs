@@ -1,7 +1,7 @@
 //! Why: the client is of use only if it speaks the protocol of the nodes that run: one event
 //! produced through it is read back through it from a node of the published image.
-use precog_client::testkit::{Cluster, Options};
-use precog_client::{Client, Start};
+use fiber_client::testkit::{Cluster, Options};
+use fiber_client::{Client, Start};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_produced_is_read_back_from_a_node_of_the_published_image() {

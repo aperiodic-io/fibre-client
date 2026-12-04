@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 /// 16 MiB batch, read, checked and synced, gets 4 s more. Not its answer's, whose size is not
 /// known before it comes (`Node::peer_raw`). Nodes, clients and the gateway all use it, so a
 /// caller does not give up on a large append the node is still within its time for; a
-/// `Duration::MAX` base stays `MAX`. ponytail: one floor rate for every link; measured per link
+/// `Duration::MAX` base stays `MAX`. Limitation: one floor rate for every link; measured per link
 /// if a slower one shows.
 pub fn deadline(base: Duration, bytes: usize) -> Duration {
     base.saturating_add(Duration::from_micros(bytes as u64 / 4))
@@ -88,7 +88,7 @@ pub const BODY_WAIT: Duration = Duration::from_secs(30);
 /// `read_frame`, the frame's bytes admitted to `meter` before its body is read, with the
 /// permit that holds them: a sender's frames take room in the shared budget before they take
 /// memory, so the connections that send bodies hold no more than the budget between them
-/// (precog#206; what a connection's buffer reads ahead of a frame's length is at most a
+/// (what a connection's buffer reads ahead of a frame's length is at most a
 /// read's 64 KiB). The body must arrive within `deadline(BODY_WAIT, len)` of its admission:
 /// room admitted is not held by a sender that trickles. `Ok(None)` on clean EOF at a frame
 /// boundary.
@@ -140,7 +140,7 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(limit: usize) -> Meter {
-        // ponytail: a permit a byte, so at most 4 GiB a meter; a coarser unit if one needs more
+        // Limitation: a permit a byte, so at most 4 GiB a meter; a coarser unit if one needs more
         let limit = limit.clamp(1, u32::MAX as usize) as u32;
         Meter {
             room: Arc::new(Semaphore::new(limit as usize)),
@@ -603,7 +603,7 @@ mod props {
     /// Why: the shared budget (`Meter`) is what bounds the memory a node gives to requests
     /// across its connections. A frame's body was read into its connection's buffer before
     /// it asked the budget for room, so a sender's connections each held a frame's bytes the
-    /// budget did not count (precog#206). A frame now waits for room before a byte of its
+    /// budget did not count. A frame now waits for room before a byte of its
     /// body is reserved: with the budget held, its connection's buffer stays at a read's
     /// size; with room, the frame comes whole with the permit that holds it.
     #[tokio::test]
@@ -665,7 +665,7 @@ mod props {
 
     /// Why: senders that stall inside their bodies held the whole budget until their
     /// deadline, and a small request behind them (a status, a read) waited as long: the node
-    /// did not answer (precog#206's scenario). Bodies on their way hold half the budget at
+    /// did not answer (an earlier change's scenario). Bodies on their way hold half the budget at
     /// most; a small frame finds room in the rest.
     #[tokio::test]
     async fn model_admitted_stalled_bodies_leave_half_the_budget_to_small_frames() {

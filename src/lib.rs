@@ -1,4 +1,4 @@
-//! Precog's Rust SDK.
+//! Fiber's Rust SDK.
 //!
 //! - [`Producer`]: batches events of one writer log, each with a dedup key (a Redpanda dedup
 //!   fork's `redpanda-dedup-key`), and appends them durably on 2 nodes. A stream's producers all prefer
@@ -10,40 +10,27 @@
 //! - Events larger than a batch: a producer and a consumer that are both `set_chunked` carry an
 //!   event of any size up to [`MAX_EVENT_BYTES`] as several events of the stream, each with a
 //!   one-byte tag; the broker stores them as any others.
-#![cfg_attr(
-    feature = "agents",
-    doc = "- Re-sent context stored once: a producer and a consumer that are both `set_extents` store an
-  event as what it adds to what its writer log already holds ([`extents`]).
-- Agents ([`agent`]): mailboxes, request/reply, sessions and checkpoints, as conventions
-  over the above."
-)]
 //! - Owned streams ([`owned`], Enterprise; `Client::own`): one owner numbers a stream's events
 //!   densely, and an owner that takes over stops the one it supersedes at its next batch.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "agents")]
-pub mod agent;
 mod clock;
 pub mod owned;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use precog_wire::chunks;
-pub use precog_wire::client as mesh;
-pub use precog_wire::control;
-pub use precog_wire::cursor;
-#[cfg(feature = "agents")]
-pub use precog_wire::extents;
-pub use precog_wire::placement;
-pub use precog_wire::proto;
-pub use precog_wire::rpc;
-pub use precog_wire::transport;
+pub use fiber_wire::chunks;
+pub use fiber_wire::client as mesh;
+pub use fiber_wire::control;
+pub use fiber_wire::cursor;
+pub use fiber_wire::placement;
+pub use fiber_wire::proto;
+pub use fiber_wire::rpc;
+pub use fiber_wire::transport;
 
 pub use proto::LogId;
 pub use transport::Addr;
 
-#[cfg(feature = "agents")]
-use crate::chunks::{ABORT, tagged};
 use crate::chunks::{Assembly, WHOLE, chunks};
 pub use crate::chunks::{CHUNK_BYTES, MAX_EVENT_BYTES};
 
@@ -286,8 +273,6 @@ impl Client {
             dedups: false,
             compress: true,
             chunked: false,
-            #[cfg(feature = "agents")]
-            extents: None,
             refused: None,
             failed: None,
             open: false,
@@ -315,8 +300,6 @@ impl Client {
             nodes: None,
             chunked: None,
             deltas: false,
-            #[cfg(feature = "agents")]
-            extents: None,
             refused: None,
             seen: None,
             rebuilt: false,
@@ -455,7 +438,7 @@ impl Client {
     /// name; one created before is refused.
     ///
     /// Sent to one node at most: a delete applied again would also delete a writer that
-    /// started in between (precog#206). When the node it was sent to does not answer, the
+    /// started in between. When the node it was sent to does not answer, the
     /// stream's floor is asked of another: risen since before the delete was sent, the delete
     /// took effect (or another one did) and that is the answer. Otherwise the outcome is
     /// unknown: the node may still apply it, and `deleted_below` tells when it has.
@@ -524,15 +507,6 @@ impl Client {
         owned::Owner::takeover(self.mesh().clone(), stream, epoch).await
     }
 
-    /// Forks owned stream `from` at `at` to a new owned stream `to` (`owned::fork`), taking
-    /// `to` over at the clock's epoch if it copies: its owner, whose events go on at `at + 1`.
-    /// None: `to` already is this fork whole (a retry after it finished), and its owner, if
-    /// any, keeps it; take it over (`own`) to write.
-    #[cfg(feature = "agents")]
-    pub async fn fork(&self, from: &str, at: u64, to: &str) -> Result<Option<owned::Owner>> {
-        let epoch = crate::clock::epoch_nanos();
-        owned::fork(self, from, at, to, epoch, |_, _| async { Ok(()) }).await
-    }
 
     /// The names of the streams with `prefix` that hold something, in order. Not a snapshot:
     /// a stream created or deleted meanwhile may or may not be named.
@@ -596,7 +570,7 @@ impl Client {
         Err(last.expect("at least one node")).context("no node took the feed")
     }
 
-    /// A live feed of a set of streams (`MeshClient::subscribe_many`, #273), through the first
+    /// A live feed of a set of streams (`MeshClient::subscribe_many`), through the first
     /// node that takes it from the first stream's preferred one: one feed for any number of
     /// streams, where `tail`s are one feed each. The node carries the members it does not
     /// hold. When it ends, open it again with `Many::members`. A feed is live and has no
@@ -617,46 +591,6 @@ impl Client {
         Err(last.expect("at least one node")).context("no node took the feed")
     }
 
-    #[cfg(feature = "agents")]
-    /// One event of an extents stream, rebuilt by a node: for a reader that does not hold
-    /// the stream's arena (a debugger opening one request). `seq` is the event's sequence
-    /// number as a consumer yields it. `None`: retention took the event, or the start of the
-    /// arena it is stored against. An event over about 16 MiB, or one whose arena is over
-    /// `extents::REBUILD_BYTES`, is refused: read it with a consumer.
-    pub async fn event(
-        &self,
-        stream: &str,
-        writer: &str,
-        epoch: u64,
-        seq: u64,
-    ) -> Result<Option<Bytes>> {
-        let log = LogId {
-            stream: stream.into(),
-            writer: writer.into(),
-            epoch,
-        };
-        let body = Bytes::from(serde_json::to_vec(&Control::ReadEvent { log, seq })?);
-        let (n, start) = (self.mc.node_count(), self.preferred(stream));
-        let mut last = anyhow::anyhow!("no node holds all of the event");
-        // a node that does not hold all of it may be behind (an acked batch is on 2 of 3)
-        for i in 0..n {
-            match self
-                .mc
-                .call((start + i) % n, Kind::Control, body.clone())
-                .await
-            {
-                Ok(f) if f.kind == Kind::Batches => return Ok(Some(f.body)),
-                // gone for good; or this node does not hold all of it, and the next may
-                Ok(f) => {
-                    if let Ok(ControlResp::Event { gone: true }) = serde_json::from_slice(&f.body) {
-                        return Ok(None);
-                    }
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last).with_context(|| format!("{stream}/{writer} seq {seq}"))
-    }
 
     /// A compacted stream's newest value of every key, by key: merged from as many of the
     /// stream's nodes as meet every two that acknowledged a put (a consumer's `need`), each
@@ -721,7 +655,7 @@ impl Client {
 
 /// Events of one writer log, appended in batches. A writer log is dense from sequence 0 within
 /// an epoch: a cursor reads it only as far as it goes on without a gap, and stops at a gap until
-/// it fills (#417). A producer never leaves one: a batch whose outcome is unknown is sent again
+/// it fills. A producer never leaves one: a batch whose outcome is unknown is sent again
 /// as it was, and after one refused the producer goes on in a new epoch of its writer from 0.
 pub struct Producer {
     client: Client,
@@ -740,16 +674,12 @@ pub struct Producer {
     in_flight: tokio::task::JoinSet<(Vec<u64>, Bytes, Result<()>)>,
     flying: std::collections::HashSet<u64>,
     /// Batches whose outcome is unknown (their deadline passed), with their dedup ids: sent
-    /// again as they are, in order, before anything newer (#417: a cursor reads a writer log
+    /// again as they are, in order, before anything newer (a cursor reads a writer log
     /// only as far as it goes on without a gap, so a log never skips a sequence of its own).
     unsent: Vec<(Vec<u64>, Bytes)>,
     dedups: bool,
     compress: bool,
     chunked: bool,
-    /// An extents producer: the log's encoder, an event it refused (reported by the next
-    /// `flush`), and the append that failed (the producer sends nothing after it).
-    #[cfg(feature = "agents")]
-    extents: Option<extents::Encoder>,
     refused: Option<anyhow::Error>,
     failed: Option<String>,
     /// An appendable message is open (`begin`).
@@ -780,50 +710,11 @@ impl Producer {
         self.chunked = on;
     }
 
-    /// Stores each event as what it adds to what this producer's writer log already holds (an
-    /// agent's request that repeats the conversation costs what is new in it): see
-    /// [`extents`]. Every producer and consumer of the stream must agree; set it before the
-    /// first `send`. It includes `set_chunked`. What it changes for the caller:
-    ///
-    /// - **No dedup ids and no `put`**: an event the broker drops or compacts away takes with
-    ///   it bytes that later events name. Both are refused: the next `flush` reports it.
-    /// - **After an append failed** (`flush` or `sync` returned its error) the producer sends
-    ///   nothing more: what it encoded since names bytes the stream may not hold, and the
-    ///   broker serves nothing of a writer log past a missing batch. Events sent since the
-    ///   last `sync` that returned `Ok` are unknown, as without this mode; a new producer
-    ///   (a new writer log, a new arena) sends them again.
-    /// - **Memory**: the producer holds its arena, up to `Extents::arena_bytes` and one
-    ///   event's new bytes, about 0.4 times that for its index, and its last event
-    ///   (`extent_bytes`). `park` lets go of it.
-    /// - **Retention**: a trim that cuts this writer log inside an arena leaves the rest of
-    ///   that arena's events unreadable (readers pass over them): up to
-    ///   `Extents::reset_events - 1` events past the trim.
-    #[cfg(feature = "agents")]
-    pub fn set_extents(&mut self, on: Option<extents::Extents>) {
-        self.extents = on.map(extents::Encoder::new);
-        self.chunked |= self.extents.is_some();
-    }
 
-    /// The bytes an extents producer holds for its writer log (0: none).
-    #[cfg(feature = "agents")]
-    pub fn extent_bytes(&self) -> usize {
-        self.extents.as_ref().map_or(0, |e| e.bytes())
-    }
 
-    /// An extents producer lets go of its arena: its next event starts a new one. For a
-    /// stream that has gone idle (a producer does not notice by itself).
-    #[cfg(feature = "agents")]
-    pub fn park(&mut self) {
-        if let Some(e) = self.extents.as_mut() {
-            e.park();
-        }
-    }
 
     /// An extents producer (`set_extents`): none without `agents`.
     fn extents_on(&self) -> bool {
-        #[cfg(feature = "agents")]
-        return self.extents.is_some();
-        #[cfg(not(feature = "agents"))]
         false
     }
 
@@ -846,24 +737,6 @@ impl Producer {
         }
         let key = dedup_key(dedup_id);
         self.dedups |= !key.is_empty();
-        #[cfg(feature = "agents")]
-        if self.extents.is_some() {
-            if self.failed.is_some() {
-                return; // the next `flush` says so
-            }
-            if !key.is_empty() {
-                return self.refuse("an extents stream takes no dedup ids");
-            }
-            // (the event's first chunk gets the next sequence number)
-            let seq = self.next_seq + self.events.len() as u64;
-            match self.extents.as_mut().unwrap().encode(seq, payload) {
-                Ok(stored) => {
-                    (chunks(&stored, CHUNK_BYTES)).for_each(|c| self.push(time_us, &[], c))
-                }
-                Err(e) => self.refuse(&e.to_string()),
-            }
-            return;
-        }
         if !self.chunked {
             return self.push(time_us, &key, payload.to_vec());
         }
@@ -889,56 +762,10 @@ impl Producer {
         }
     }
 
-    /// Begins an appendable message with its first part (an LLM's first tokens): one event
-    /// whose end is not known yet, sent as it is written. `append` adds to it, `commit` ends
-    /// it, `abort` drops it; nothing else is sent while it is open. A consumer that is
-    /// `set_chunked` gets it whole at its commit, one that is `set_deltas` each part as it
-    /// arrives (`chunks`, appendable messages). A chunked producer only, without extents; no
-    /// dedup id. Each part is buffered as any event: `flush` sends it.
-    #[cfg(feature = "agents")]
-    pub fn begin(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, true, false, part)
-    }
 
-    /// Adds a part to the open message.
-    #[cfg(feature = "agents")]
-    pub fn append(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, false, false, part)
-    }
 
-    /// Ends the open message with its last part (may be empty): readers get it whole.
-    #[cfg(feature = "agents")]
-    pub fn commit(&mut self, time_us: u64, part: &[u8]) {
-        self.part(time_us, false, true, part)
-    }
 
-    /// Ends the open message without a commit: readers of whole events never see it, and
-    /// readers of deltas are told.
-    #[cfg(feature = "agents")]
-    pub fn abort(&mut self, time_us: u64) {
-        match self.open {
-            true => self.push(time_us, &[], vec![ABORT]),
-            false => self.refuse("no message is open"),
-        }
-        self.open = false;
-    }
 
-    /// A part of an appendable message, as `chunks::tagged`: `opens` begins it, `closes`
-    /// commits it.
-    #[cfg(feature = "agents")]
-    fn part(&mut self, time_us: u64, opens: bool, closes: bool, part: &[u8]) {
-        if !self.chunked || self.extents_on() {
-            return self.refuse("an appendable message takes a chunked producer, not extents");
-        }
-        if self.open == opens {
-            return self.refuse(match opens {
-                true => "a message is open: commit or abort it first",
-                false => "no message is open",
-            });
-        }
-        self.open = !closes;
-        tagged(part, CHUNK_BYTES, opens, closes).for_each(|c| self.push(time_us, &[], c));
-    }
 
     fn push(&mut self, time_us: u64, key: &[u8], payload: Vec<u8>) {
         self.bytes += 14 + key.len() + payload.len();
@@ -963,8 +790,8 @@ impl Producer {
     /// longer, whatever became of it. An extents producer whose append failed sends nothing
     /// more. Another's batch whose outcome is unknown is sent again, as it is, at the next
     /// `flush`; one refused (none of it stored) leaves its log a gap no batch fills, so the
-    /// producer goes on in a new epoch of its writer from sequence 0 (#417).
-    // ponytail: batches of the old epoch in flight when one is refused stay past its gap; a
+    /// producer goes on in a new epoch of its writer from sequence 0.
+    // Limitation: batches of the old epoch in flight when one is refused stay past its gap; a
     // refusal of an SDK batch is the stream's (a token, a class), and refuses those too
     fn acked(&mut self, (ids, b, r): (Vec<u64>, Bytes, Result<()>)) -> Result<()> {
         for id in &ids {
@@ -1092,12 +919,6 @@ impl Producer {
     }
 }
 
-/// About the most bytes of events an extents consumer rebuilds in one `poll` (and one event
-/// whatever its size): `max_bytes` bounds the stored bytes a poll looks at, and an event stored
-/// as a few bytes rebuilds to megabytes. Twice the largest read of stored bytes a node gives,
-/// so a stream that shares nothing reads as fast as before.
-#[cfg(feature = "agents")]
-pub const POLL_REBUILT_BYTES: usize = 16 << 20;
 
 /// A cursor this long is folded before a read (`Consumer::fold`); a shorter one costs no
 /// request.
@@ -1213,7 +1034,7 @@ fn gone(cursor: &Cursor, answers: &[Ends]) -> std::collections::BTreeSet<LogId> 
 }
 
 /// Drops from `cursor` the logs of writers that are not fenced (a writer that never comes
-/// back, precog#234) that every one of `rounds`, asked one after the other with no read
+/// back) that every one of `rounds`, asked one after the other with no read
 /// between (AskThenRead), says are `gone`, if there are more rounds than nodes (Rounds: a
 /// node takes a batch once, but after it starts with nothing, so a copy can hide from a round
 /// by hopping to a node already asked at most once a node, and once more for a wipe).
@@ -1254,13 +1075,10 @@ pub struct Consumer {
     chunked: Option<std::collections::HashMap<LogId, Assembly>>,
     /// A chunked consumer that yields appendable messages' parts (`set_deltas`).
     deltas: bool,
-    /// An extents consumer: each writer log's arena and event in the making.
-    #[cfg(feature = "agents")]
-    extents: Option<extents::Readers>,
     resume: Cursor,
     refused: Option<anyhow::Error>,
     /// The ids it delivered within the stream's dedup window, once a node said the window
-    /// (#526): a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
+    ///: a later copy of one is skipped. `rebuilt`: it indexed what its cursor is past.
     seen: Option<Seen>,
     rebuilt: bool,
     /// The most ids its window holds (`set_dedup_max_entries`), below its nodes' cap.
@@ -1271,11 +1089,10 @@ pub struct Consumer {
 /// its nodes' cap if lower (`Consumer::set_dedup_max_entries`).
 pub const DEDUP_MAX_ENTRIES: u64 = 1_000_000;
 
-/// The ids a consumer delivered within its stream's dedup window (#526,
-/// crates/models/src/dedup_read.rs, rule `window`). A stream's log may hold an id twice (dedup at
+/// The ids a consumer delivered within its stream's dedup window (/// crates/models/src/dedup_read.rs, rule `window`). A stream's log may hold an id twice (dedup at
 /// the write path is each node's, and best effort): its consumer skips a later copy. At its cap
 /// the oldest quarter goes, and the window shortens past them (`overflowed`: not exact there).
-/// ponytail: the window runs on the consumer's clock, so a reader of old data skips an id sent
+/// Limitation: the window runs on the consumer's clock, so a reader of old data skips an id sent
 /// again more than the window after its first copy if it reads both within the window
 struct Seen {
     window: std::time::Duration,
@@ -1334,7 +1151,7 @@ impl Seen {
 }
 
 impl Consumer {
-    /// The copies of an id already delivered that this consumer skipped (#526).
+    /// The copies of an id already delivered that this consumer skipped.
     pub fn duplicates_skipped(&self) -> u64 {
         self.seen.as_ref().map_or(0, |s| s.skipped)
     }
@@ -1364,7 +1181,7 @@ impl Consumer {
     /// past its end). Rule `whole`: it reads a node that holds every log up to the cursor's
     /// position, and is false with none up (it waits: one lacking a copy it delivered would
     /// let the other through). At the window's cap it stops, counted in `overflowed`.
-    /// ponytail: whole batches are read back, a request for keys only would cost less
+    /// Limitation: whole batches are read back, a request for keys only would cost less
     async fn rebuild(
         &mut self,
         window: std::time::Duration,
@@ -1478,38 +1295,8 @@ impl Consumer {
         self.resume = self.cursor.clone();
     }
 
-    /// Reads appendable messages (`Producer::begin`) part by part as they arrive: set it
-    /// before the first `poll`. It includes `set_chunked`, and `poll` yields each stored event
-    /// still tagged (`chunks::WHOLE`, `FIRST`, `MIDDLE`, `LAST` or `ABORT`, then its bytes)
-    /// with the sequence of its message's first part: an event a chunked producer cut reads
-    /// as a message committed. `cursor` and `commit` give the start of the message being
-    /// read, so a consumer that resumes gets its parts again from the first.
-    #[cfg(feature = "agents")]
-    pub fn set_deltas(&mut self, on: bool) {
-        self.set_chunked(on);
-        self.deltas = on;
-    }
 
-    /// Reads the events an extents producer stored (`Producer::set_extents`): set it before
-    /// the first `poll`. Wherever the consumer starts, it yields whole events: one in the
-    /// middle of an arena first reads the log again from the arena's start (at most
-    /// `Extents::reset_events` events, or `Extents::arena_bytes`), and `cursor` and `commit`
-    /// give the position after the last event yielded, as without this mode. Events whose
-    /// arena's start retention has trimmed are passed over (`passed_over` counts them); a
-    /// damaged event, or one that is not of this mode, is an error of the next `poll`, and
-    /// its log is read on from its next reset. It holds each writer log's arena and last
-    /// event, at most about `extents::READER_BYTES` over the stream's logs.
-    #[cfg(feature = "agents")]
-    pub fn set_extents(&mut self, on: bool) {
-        self.extents = on.then(Default::default);
-        self.resume = self.cursor.clone();
-    }
 
-    /// Events an extents consumer passed over.
-    #[cfg(feature = "agents")]
-    pub fn passed_over(&self) -> u64 {
-        self.extents.as_ref().map_or(0, |r| r.passed_over)
-    }
 
     /// The next events (about `max_bytes` of batches), per writer in sequence order; empty when
     /// caught up. Fails over to the next node on an error.
@@ -1591,7 +1378,7 @@ impl Consumer {
             .map(|s| s.window)
             .filter(|_| !self.rebuilt)
         {
-            // (not caught up: it waits for a node that holds what its cursor covers, #608)
+            // (not caught up: it waits for a node that holds what its cursor covers)
             if !self.rebuild(window, &nodes.0, max_bytes).await {
                 self.nodes = Some(nodes);
                 anyhow::bail!(
@@ -1606,7 +1393,7 @@ impl Consumer {
         // a node with nothing past the cursor may be behind (an acked batch is on 2 of 3): caught
         // up only when none of the stream's nodes has more, and enough of them said so that one
         // holds a copy of every acked batch, as `end` counts them (`EndCoversAcked`: any
-        // n - copies + 1). ponytail: an empty poll asks each of them; ask the merged end
+        // n - copies + 1). Limitation: an empty poll asks each of them; ask the merged end
         // (`Client::end`) first if tailing readers' empty polls cost too much
         let n = nodes.0.len();
         let need = n - n.min(2) + 1; // the producers' copies: n.min(2)
@@ -1643,45 +1430,15 @@ impl Consumer {
         }
         let mut out = vec![];
         // writer logs an extents reader goes back in: the rest of this read is not theirs
-        #[cfg(feature = "agents")]
-        let mut rewound = std::collections::HashSet::new();
-        #[cfg(feature = "agents")]
-        let mut room = POLL_REBUILT_BYTES;
         while body.remaining() >= 4 {
             let len = body.get_u32_le() as usize;
             anyhow::ensure!(body.remaining() >= len, "truncated batches");
             let b = Batch::parse(body.split_to(len))?;
-            #[cfg(feature = "agents")]
-            if rewound.contains(&b.id.log) {
-                continue;
-            }
             let from = self.cursor.get(&b.id.log).copied().unwrap_or(0);
             let events = b.try_events()?.into_iter().filter(|e| e.seq >= from);
             self.cursor.insert(b.id.log.clone(), b.end_seq());
             // (an owner's log holds its events raw, whoever wrote it: never an extents log)
             let owned = b.id.log.writer == crate::proto::OWNER;
-            #[cfg(feature = "agents")]
-            if let Some(readers) = self.extents.as_mut().filter(|_| !owned) {
-                let back = readers.batch(&b.id.log, events, &mut out, &mut room);
-                if let Some(to) = back {
-                    self.cursor.insert(b.id.log.clone(), to);
-                    rewound.insert(b.id.log.clone());
-                }
-                // (a reader that goes back for an arena resumes where it did before)
-                if back.is_none() || room == 0 {
-                    let at = readers.resume(&b.id.log).unwrap_or(b.end_seq());
-                    // (a consumer that starts past a batch's last event reads none of it)
-                    let resume = self.resume.entry(b.id.log.clone()).or_insert(0);
-                    *resume = at.max(*resume);
-                }
-                self.refused = self.refused.take().or(readers.take_error());
-                if room == 0 {
-                    // rebuilt enough: the batches after this one were not looked at, and the
-                    // next poll reads them
-                    break;
-                }
-                continue;
-            }
             let Some(logs) = self.chunked.as_mut().filter(|_| !owned) else {
                 // (an extents reader's position is `resume`)
                 self.resume.insert(b.id.log.clone(), b.end_seq());
@@ -1719,9 +1476,6 @@ impl Consumer {
 
     /// Where the consumer is: a position valid on every node.
     pub fn cursor(&self) -> &Cursor {
-        #[cfg(feature = "agents")]
-        let extents = self.extents.is_some();
-        #[cfg(not(feature = "agents"))]
         let extents = false;
         match self.chunked.is_some() || extents {
             true => &self.resume,
@@ -1892,7 +1646,7 @@ mod props {
     }
 
     /// Why: a delete applied twice deletes a writer that started in between, so the SDK sends
-    /// it to one node at most (precog#206). When that node does not answer, the stream's floor
+    /// it to one node at most. When that node does not answer, the stream's floor
     /// asked of another says whether it took effect: risen since before the delete was sent,
     /// the delete's answer; not risen, the outcome is unknown and the error says what to ask.
     #[tokio::test]
@@ -1942,7 +1696,7 @@ mod props {
         assert_eq!(p.flying, [3].into());
     }
 
-    /// Why (#417): a cursor reads a writer log only as far as it goes on without a gap. A batch
+    /// Why: a cursor reads a writer log only as far as it goes on without a gap. A batch
     /// whose outcome is unknown is sent again as it was, before anything newer (it may be
     /// stored: the same bytes are a duplicate, never a second copy); one refused is stored
     /// nowhere, and the producer goes on in a new epoch of its writer from sequence 0, so no
@@ -1990,17 +1744,6 @@ mod props {
         let refused = Err(mesh::Refused(ack).into());
         assert!(p.acked((vec![], Bytes::new(), refused)).is_err());
         assert_eq!(p.log.epoch, u64::MAX / 2 + 1);
-        #[cfg(feature = "agents")]
-        {
-            let mut x = client.producer("s", "x");
-            x.set_extents(Some(Default::default()));
-            let down = Err(anyhow::anyhow!("down"));
-            assert!(x.acked((vec![], Bytes::new(), down)).is_err());
-            assert!(
-                x.failed.is_some() && x.unsent.is_empty(),
-                "an extents producer stops"
-            );
-        }
     }
 
     /// Why: a producer whose nodes do not say where its stream is (here, none answers)
@@ -2240,21 +1983,6 @@ mod props {
         );
     }
 
-    /// What a consumer in `mode` yields of what `p` buffered, read as one batch of its log.
-    #[cfg(feature = "agents")]
-    fn read_back(p: &Producer, mode: fn(&mut Consumer)) -> (Vec<Event>, Option<u64>) {
-        let evs: Vec<(u64, &[u8], &[u8])> = (p.events.iter())
-            .map(|(t, k, v)| (*t, &k[..], &v[..]))
-            .collect();
-        let b = Batch::encode_keyed(&p.log, p.next_seq, &evs).unwrap();
-        let mut body = (b.len() as u32).to_le_bytes().to_vec();
-        body.extend_from_slice(&b);
-        let mut c = p.client.consumer_at("s", Default::default());
-        mode(&mut c);
-        let got = c.take(body.into()).unwrap().unwrap();
-        assert!(c.refused.is_none());
-        (got, c.cursor().get(&p.log).copied())
-    }
 
     /// Why: an owned stream holds its events raw, whoever wrote it (the SDK's `Owner`, the
     /// HTTP door's), so a consumer reads an owner's log raw whatever it reads other logs as:
@@ -2273,8 +2001,6 @@ mod props {
         body.extend_from_slice(&b);
         let mut modes: Vec<fn(&mut Consumer)> = vec![];
         modes.push(|c| c.set_chunked(true));
-        #[cfg(feature = "agents")]
-        modes.push(|c| c.set_extents(true));
         for mode in modes {
             let mut c = client.consumer_at("s", Default::default());
             mode(&mut c);
@@ -2286,104 +2012,7 @@ mod props {
         }
     }
 
-    /// Why: an appendable message is what a producer of an LLM's answer sends as it is
-    /// written: a reader of whole events gets it once, whole, at its commit, and nothing of
-    /// one aborted; a reader of deltas gets each part as it was appended (a part over a chunk
-    /// cut, and put back), with its message's sequence and how it ended.
-    #[cfg(feature = "agents")]
-    #[test]
-    fn an_appendable_message_reads_back_whole_or_as_its_deltas() {
-        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
-        let mut p = client.producer("s", "w");
-        p.set_chunked(true);
-        let big = vec![7u8; CHUNK_BYTES + 3];
-        p.begin(1, b"Hel");
-        p.append(2, b"lo, ");
-        p.append(3, &big);
-        p.commit(4, b"world");
-        p.send(5, &[], b"an event");
-        p.begin(6, b"never mind");
-        p.abort(7);
-        let start = p.position().1;
-        p.begin(8, b"still writing");
-        assert!(p.refused.is_none());
-        let (whole, at) = read_back(&p, |c| c.set_chunked(true));
-        assert_eq!(
-            at,
-            Some(start),
-            "a resumed reader starts at the open message"
-        );
-        let payloads: Vec<Vec<u8>> = whole.iter().map(|e| e.payload.to_vec()).collect();
-        let message = [&b"Hello, "[..], &big, b"world"].concat();
-        assert_eq!(payloads, [message.clone(), b"an event".to_vec()]);
-        assert_eq!((whole[0].seq, whole[0].event_time_us), (0, 1));
-        let (mut deltas, at) = read_back(&p, |c| c.set_deltas(true));
-        assert_eq!(at, Some(start));
-        assert_eq!(
-            deltas.pop().map(|e| (e.seq, e.payload.to_vec())),
-            Some((start, b"\x01still writing".to_vec()))
-        );
-        let (mut shown, mut ends) = (std::collections::BTreeMap::<u64, Vec<u8>>::new(), vec![]);
-        for e in &deltas {
-            shown
-                .entry(e.seq)
-                .or_default()
-                .extend_from_slice(&e.payload[1..]);
-            if e.payload[0] != chunks::FIRST && e.payload[0] != chunks::MIDDLE {
-                ends.push((e.seq, e.payload[0]));
-            }
-        }
-        let seqs: Vec<u64> = shown.keys().copied().collect();
-        assert_eq!(shown[&0], message);
-        assert_eq!(&shown[&seqs[1]], b"an event");
-        assert_eq!(&shown[&seqs[2]], b"never mind");
-        let ended = [
-            (0, chunks::LAST),
-            (seqs[1], chunks::WHOLE),
-            (seqs[2], chunks::ABORT),
-        ];
-        assert_eq!(ends, ended);
-    }
 
-    /// Why: one message is open at a time in a writer log, and nothing else goes while it is
-    /// (an event between its parts would end it for every reader); a part with no message
-    /// open, or on a producer whose streams are not chunked or are extents, would be read as
-    /// something it is not. Each is refused, and the next `flush` says so.
-    #[cfg(feature = "agents")]
-    #[tokio::test]
-    async fn a_part_out_of_place_is_refused_and_nothing_of_it_is_sent() {
-        let client = Client::connect(&["tcp://127.0.0.1:1"], "tok").unwrap();
-        let fresh = |chunked: bool| {
-            let mut p = client.producer("s", "w");
-            p.set_chunked(chunked);
-            p
-        };
-        type Misuse = (&'static str, fn(&mut Producer));
-        let misuse: [Misuse; 8] = [
-            ("not chunked", |p| p.set_chunked(false)),
-            ("extents", |p| p.set_extents(Some(Default::default()))),
-            ("append, none open", |p| p.append(0, b"x")),
-            ("commit, none open", |p| p.commit(0, b"x")),
-            ("abort, none open", |p| p.abort(0)),
-            ("begin twice", |p| p.begin(0, b"x")),
-            ("send while open", |p| p.send(0, &[], b"x")),
-            ("put while open", |p| p.put(0, b"k", b"x")),
-        ];
-        for (i, (what, before)) in misuse.into_iter().enumerate() {
-            let mut p = fresh(true);
-            if i >= 5 {
-                p.begin(0, b"open");
-            }
-            let held = p.events.len();
-            before(&mut p);
-            if i < 2 {
-                p.begin(0, b"x");
-            }
-            assert_eq!(p.events.len(), held, "{what}: nothing more buffered");
-            let e = p.flush().await.expect_err(what).to_string();
-            assert!(e.contains("was not sent"), "{what}: {e}");
-        }
-    }
 
     fn log(w: u8, epoch: u64) -> LogId {
         LogId {
@@ -2496,7 +2125,7 @@ mod props {
     /// Why: `poll` forgets what retention took before it reads (`poll_batches`): a round of
     /// `Ends` per node and one more (`Client::rounds`), and no more, then the read, with a
     /// cursor that names none of it, and its events. A reader that forgot nothing was stuck
-    /// at the cap (precog#234); one that asked rounds for ever never read.
+    /// at the cap; one that asked rounds for ever never read.
     #[tokio::test]
     async fn a_poll_forgets_what_retention_took_by_a_round_per_node_and_one_then_reads() {
         let n = FOLD_AT;
@@ -2574,7 +2203,7 @@ mod props {
     }
 
     /// Why: a writer that never comes back (a pod renamed on every rollout) is never fenced,
-    /// so its log stayed named for good and the cursor passed the cap (precog#234). Once
+    /// so its log stayed named for good and the cursor passed the cap. Once
     /// retention took all of it on every node, by a round of answers per node and one more in
     /// a row (the CursorBound model in crates/models/src/cursor.rs, Forget), it is dropped; a node that never held it
     /// (a node down while the writer wrote) holds nothing of it, and is no reason to keep it.
@@ -2688,7 +2317,7 @@ mod props {
         /// of on every node (one node's end, and an acknowledged batch on the others is passed
         /// over). And it must fold what it may: of a writer it folded, nothing it names under
         /// its mark is at its end, and the old mark is gone. A log retention took to its end
-        /// on every node is at its end (TrimDone): named, it would never move (precog#131).
+        /// on every node is at its end (TrimDone): named, it would never move.
         #[test]
         fn a_fold_reads_on_from_where_the_cursor_stood_but_epochs_read_to_their_end_everywhere(
             named in prop::collection::btree_map((0u8..2, 1u64..7), prop_oneof![0u64..4, Just(FOLDED)], 0..8),
@@ -2826,7 +2455,7 @@ mod props_seen {
     use proptest::prelude::*;
 
     proptest! {
-        /// Why: a consumer skips a later copy of an id by this window (#526): it lets an id
+        /// Why: a consumer skips a later copy of an id by this window: it lets an id
         /// through once while it holds it, again once the window is past, and at its cap the
         /// oldest quarter goes first. Against a reference that keeps the ids in order.
         #[test]
@@ -3107,7 +2736,7 @@ mod model_rebuild {
             (Read::Lacks, true),
             (Read::Batches, false),
         ] {
-            // (and says it waits: an empty poll would say it is caught up, #608)
+            // (and says it waits: an empty poll would say it is caught up)
             let mut r = opened_at(&node(100, read, back).await, 1);
             let e = r.poll(1 << 20).await.unwrap_err();
             assert!(format!("{e:#}").contains("waits"), "{e:#}");
@@ -3130,7 +2759,7 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 1);
     }
 
-    /// Why: the rebuild reads back the window by the consumer's clock (a bound, #616's review,
+    /// Why: the rebuild reads back the window by the consumer's clock (a bound, an earlier change's review,
     /// finding 1; spec/README "Not verified"): "a"'s copy, older than the window by now, is not
     /// read back, and "b"'s x, its copy, is delivered though it may have come within the
     /// window of "a"'s in the log's time. "c"'s y too. (And a log with nothing in the window
@@ -3146,7 +2775,7 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 0);
     }
 
-    /// Why: the window runs on the consumer's clock (a bound, #616's review, finding 1): an id
+    /// Why: the window runs on the consumer's clock (a bound, an earlier change's review, finding 1): an id
     /// sent again long after its first copy (new to the write path, past its window) is
     /// skipped by a consumer that reads both within its window, as a catching-up one does.
     /// This pins today's behaviour: an event dropped for this reader, which the nodes' time
@@ -3183,7 +2812,7 @@ mod model_rebuild {
         assert_eq!(r.dedup_overflowed(), 1);
     }
 
-    /// Why (#616's review): at the window's cap the rebuild lets the oldest ids go, as the
+    /// Why (an earlier change's review): at the window's cap the rebuild lets the oldest ids go, as the
     /// live path does, and keeps the newest: of x, z (a's), x (b's) and y (c's), read back in
     /// that order under a cap of 1, y is held, and the ids let go are counted.
     #[tokio::test]
@@ -3197,7 +2826,7 @@ mod model_rebuild {
         assert_eq!(r.dedup_overflowed(), 3);
     }
 
-    /// Why (#616's review): what the rebuild reads back is indexed, not delivered: an id it
+    /// Why (an earlier change's review): what the rebuild reads back is indexed, not delivered: an id it
     /// meets twice there (both copies below the cursor) is no copy it skipped.
     #[tokio::test]
     async fn a_rebuild_counts_no_id_it_reads_back_twice_as_skipped() {
@@ -3206,7 +2835,7 @@ mod model_rebuild {
         assert_eq!(r.duplicates_skipped(), 0);
     }
 
-    /// Why (#616's review): a consumer's window holds no more ids than its own cap (1M by
+    /// Why (an earlier change's review): a consumer's window holds no more ids than its own cap (1M by
     /// default, about 45 MB) or a lower one it is set to, whatever its nodes keep.
     #[tokio::test]
     async fn a_consumer_s_window_is_capped_by_its_own_setting_too() {

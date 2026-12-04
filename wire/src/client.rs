@@ -53,7 +53,7 @@ impl Link {
     /// Whether a request that may go to any node passes this one over: it failed a moment
     /// ago (`DOWN`), or since then another request dials it. A frozen node takes the dial and
     /// answers nothing, and requests queued behind one dial after another would each wait a
-    /// timeout per request before it (#236).
+    /// timeout per request before it.
     fn passed_over(&self) -> bool {
         let failed = *self.down_until.lock();
         failed.is_some_and(|t| crate::clock::now() < t || self.connecting.try_lock().is_err())
@@ -434,10 +434,10 @@ impl MeshClient {
 
     /// A request that must be applied at most once (a delete: each application forgets the
     /// writers there are then, so one sent again after it was applied also forgets a writer
-    /// that started in between: precog#206), to the first node from `start` that takes the
+    /// that started in between: an earlier change), to the first node from `start` that takes the
     /// dial, and that node's answer with its index. A node that cannot be dialled was sent
     /// nothing, and the next one is tried; one that was sent the request and did not answer
-    /// may have applied it, and no other is asked: the outcome is unknown (precog-models
+    /// may have applied it, and no other is asked: the outcome is unknown (fiber-models
     /// `deletes/Asked`, rule Once).
     pub async fn once(&self, start: usize, kind: Kind, body: Bytes) -> Result<(usize, Frame)> {
         let n = self.node_count();
@@ -640,7 +640,7 @@ impl MeshClient {
         Ok((c, id, rx))
     }
 
-    /// Opens a live feed of a set of streams on one node (`Kind::SubscribeMany`, #273), on a
+    /// Opens a live feed of a set of streams on one node (`Kind::SubscribeMany`), on a
     /// connection of its own: the node carries the members it does not hold. `Many` says what
     /// its set is as each part of a change is answered, so a reader whose feed ended (its
     /// node, or one carrying a member, gone) opens it again with `Many::members`, anywhere.
@@ -1016,7 +1016,7 @@ mod props {
         });
     }
 
-    /// Why: a node answers an inventory in binary (`ControlResp::encode`, #356) and every
+    /// Why: a node answers an inventory in binary (`ControlResp::encode`) and every
     /// other control request in JSON, so a client reads the answer by its encoding: an
     /// operator's client asking for an inventory reads it, as it reads any other answer.
     #[test]
@@ -1206,7 +1206,7 @@ mod props {
 
     /// Why: a node frozen, killed or cut off costs the appends sent to it before the client
     /// knew one timeout each, then fail over; the appends after go to the next node, not
-    /// one after another through a dial of the frozen node each (issue #236: every append
+    /// one after another through a dial of the frozen node each (an earlier change: every append
     /// that started at the frozen node waited its whole fault). A request for that node
     /// alone is still sent to it (a node just restarted answers it).
     #[test]
@@ -1369,7 +1369,7 @@ mod props {
     /// and no node answering is an outcome unknown. An ack behind nodes that do not answer
     /// comes by hedges, not a timeout each: there, a node that does not answer is given an
     /// hour, so only a hedge reaches the node that acks (a wall-clock bound failed on a CI
-    /// runner that stalled past the timeout, #423's test (1)). Each node that answers does so
+    /// runner that stalled past the timeout, an earlier change's test (1)). Each node that answers does so
     /// within `hedge_after` (a slower one is hedged, and the next one's answer may come first):
     /// the runtime's clock is paused, and moves only while nothing can run, so a runner that
     /// stalls the test past `hedge_after` does not hedge an answer on its way (CI did).
@@ -1683,7 +1683,7 @@ mod props {
         #![proptest_config(ProptestConfig::with_cases(24))]
 
         /// Why: a delete sent again after a node applied it also deletes a writer that started
-        /// in between (precog#206). `once` sends the request to the first node that takes the
+        /// in between. `once` sends the request to the first node that takes the
         /// dial and to no other: its answer, or an outcome unknown; none taking the dial is a
         /// failure with nothing sent. The model's rule Once (`deletes/Asked`), at the code.
         #[test]
@@ -1864,7 +1864,7 @@ mod model_append_many {
     }
 
     /// Why: an append is sent to the next node too once its node has not answered within four
-    /// of its round trips (#371, `Link::hedge`). An append's wait in the queue for a frame is not
+    /// of its round trips (`Link::hedge`). An append's wait in the queue for a frame is not
     /// the node's round trip: counted in, it grew the hedge delay with the load, past a second on
     /// a busy runner, and an append to a node that froze waited that long (`features/mesh.feature`,
     /// a node frozen under 8 producers). A node that answers every frame in 50 ms, sent 20 appends
@@ -2165,7 +2165,7 @@ mod model_nodes {
         }
     }
 
-    /// Why (#526): a consumer learns a stream's nodes and their dedup window from the first
+    /// Why: a consumer learns a stream's nodes and their dedup window from the first
     /// node that answers, from `start` round-robin. The node itself (no address) is the one
     /// asked, another is a node the client learns of; a node down, or one that answers
     /// something else, is passed over; none answering is an error.

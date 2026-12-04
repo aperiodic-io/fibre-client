@@ -620,7 +620,7 @@ impl Batch {
 
     /// Whether its events read: a compressed block that does not decompress to its length is
     /// an error (parsing does not decompress). A node refuses such a batch from a client
-    /// before it acknowledges it (precog#206): the CRC covers the block, so only a broken or
+    /// before it acknowledges it: the CRC covers the block, so only a broken or
     /// hostile producer makes one, and stored it would be acknowledged and unreadable.
     pub fn readable(&self) -> Result<()> {
         match self.z {
@@ -701,7 +701,7 @@ pub enum Kind {
     /// A message of the control plane's log between two nodes (`consensus::Wire`), and its
     /// answer: only a peer sends one.
     Raft = 11,
-    /// A live feed of a set of streams (#273), JSON `SubscribeMany`: sent first to open it, then on
+    /// A live feed of a set of streams, JSON `SubscribeMany`: sent first to open it, then on
     /// its req_id to change the set. Each change is answered by `ControlResp` frames (JSON
     /// `FeedChanged`), in order with the feed's `Push` frames (one raw batch each, which names
     /// its stream): in parts, one from the node the feed is on for its own streams and one from
@@ -856,7 +856,7 @@ pub fn peer_protocol(answer: &[u8]) -> Result<u32> {
 /// `Kind::ReplicateMany`'s body: `u32 origin | repeated (u32 len | batch)`, at least one batch,
 /// none empty.
 /// From any batches it can walk twice: a slice of them, or the replicates waiting for a frame,
-/// which keep their own batch (no vector of cloned handles first: #431).
+/// which keep their own batch (no vector of cloned handles first: an earlier change).
 pub fn encode_replicate_many<'a, I>(origin: u32, batches: I) -> Bytes
 where
     I: IntoIterator<Item = &'a Bytes>,
@@ -1099,7 +1099,7 @@ pub struct Subscribe {
 
 /// Written with `from_start: false`, which a node of the protocol before (5) asks for and does
 /// not look at beside a cursor: a feed opened or carried through a node of this version reaches
-/// such a node as the same feed while a cluster rolls. ponytail: drop it once
+/// such a node as the same feed while a cluster rolls. Limitation: drop it once
 /// `OLDEST_PEER_PROTOCOL` is past 5.
 impl Serialize for Subscribe {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -1215,14 +1215,6 @@ pub enum Control {
     Latest {
         stream: String,
     },
-    /// One event of an extents stream, rebuilt by the node (`Node::read_event`): the event
-    /// whose first stored event has sequence `seq` in `log`. Answered as `Kind::Batches`
-    /// holding the event's bytes and nothing else, or as `ControlResp::Event`.
-    #[cfg(feature = "agents")]
-    ReadEvent {
-        log: LogId,
-        seq: u64,
-    },
     /// Deletes the stream: every writer log of it there is, on every node, for good
     /// (`Node::delete_stream`). Answered with the epoch it is deleted below: a writer of a new
     /// stream of that name needs an epoch at or above it.
@@ -1230,7 +1222,7 @@ pub enum Control {
         stream: String,
     },
     /// `Delete` by the stream's owner of `epoch`, fenced at it (a Durable Streams stream
-    /// expired: `precog_gateway::durable`): refused, deleting nothing, if a node of the stream
+    /// expired: `fiber_gateway::durable`): refused, deleting nothing, if a node of the stream
     /// has promised a newer owner (`Refused::Fenced`, with its epoch); else answered as
     /// `Delete` is. A node of a release before it refuses the request, so it is never served
     /// as an unfenced delete.
@@ -1352,7 +1344,7 @@ pub enum Control {
         stream: String,
         epoch: u64,
         log: Vec<(u64, u64)>,
-        /// ponytail: a batch in JSON is an array of numbers; a binary frame if owned appends'
+        /// Limitation: a batch in JSON is an array of numbers; a binary frame if owned appends'
         /// bytes on the wire come to matter
         #[serde(default)]
         batch: Option<Vec<u8>>,
@@ -1515,7 +1507,7 @@ pub enum ControlResp {
         nodes: Vec<Member>,
         /// The node's dedup window and its cap of ids per stream (`dedup_window_ms`,
         /// `dedup_max_entries`), if it keeps one: a consumer keeps the ids it delivered for as
-        /// long (#526, crates/models/src/dedup_read.rs). A node of a version without it says
+        /// long (crates/models/src/dedup_read.rs). A node of a version without it says
         /// nothing, and its consumers keep none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup: Option<(u64, u64)>,
@@ -1538,12 +1530,6 @@ pub enum ControlResp {
     },
     Lacks {
         seqs: Vec<u64>,
-    },
-    /// No event for a `ReadEvent`. `gone`: retention took it or its arena's start, for
-    /// good; else this node does not hold all of it (another may).
-    #[cfg(feature = "agents")]
-    Event {
-        gone: bool,
     },
     /// A node's copy of an owned stream (`Control::Promise`, `Own`, `Owned`): its fence, its
     /// log's runs, and how far it holds the log without a gap. `refused`: why it refused the
@@ -1625,7 +1611,7 @@ impl ControlResp {
 pub type EndsAnswer = (Vec<(String, u64, u64, u64)>, Vec<(String, u64)>);
 
 /// The binary format of an answer to `Control::Inventory` (`Inventory::encode`), which a peer
-/// asks for by the request's `format`. An ask for another (a node before it asked for JSON, #356)
+/// asks for by the request's `format`. An ask for another (a node before it asked for JSON)
 /// is refused, and so is an answer in JSON (`Inventory::decode`).
 pub const INVENTORY_FORMAT: u8 = 1;
 const INVENTORY_MAGIC: &[u8; 3] = b"PCI";
@@ -2245,8 +2231,8 @@ mod props {
         assert!(serde_json::from_slice::<Control>(unknown).is_err());
     }
 
-    /// Why: a node built without `agents` (docs/BRAND-SPLIT.md §4.3) uses this crate so, and it
-    /// serves beside a Precog node as a peer. `Control` is tagged by variant name, so taking
+    /// Why: a node built without `agents` (the design notes §4.3) uses this crate so, and it
+    /// serves beside a Fiber node as a peer. `Control` is tagged by variant name, so taking
     /// the agent requests out must leave every shared request's bytes as they are, with the
     /// feature on and off; and a node without them refuses one as an unknown request, never
     /// reads it as another.
@@ -2290,9 +2276,6 @@ mod props {
             assert_eq!(back.unwrap(), json);
         }
         let agents = r#"{"op":"read_event","log":{"stream":"s","writer":"w","epoch":1},"seq":2}"#;
-        #[cfg(feature = "agents")]
-        serde_json::from_str::<Control>(agents).unwrap();
-        #[cfg(not(feature = "agents"))]
         serde_json::from_str::<Control>(agents).unwrap_err();
     }
 
@@ -2434,7 +2417,7 @@ mod props {
         }
 
         /// Why: the origin encodes a frame straight from the replicates waiting for it (their
-        /// batch and where its ack goes), without a vector of cloned handles first (#431). The
+        /// batch and where its ack goes), without a vector of cloned handles first. The
         /// peer reads the frame by its bytes, so they must be exactly those of the encoder before
         /// the change, kept here as the reference, for any batches.
         #[test]

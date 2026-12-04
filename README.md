@@ -1,15 +1,15 @@
-# precog-client
+# fiber-client
 
 **Fast, durable event streaming with no leader to fail over.** These are the official clients for
-[Precog](https://github.com/aperiodic-io/precog-core), a leaderless event broker. Send events, read
+[Fiber](https://github.com/aperiodic-io/fiber-core), a leaderless event broker. Send events, read
 them back from any node, and pick up where you left off after a crash.
 
-> This repository is mirrored from Precog's `clients/` folder. Please open issues here.
+> This repository is mirrored from Fiber's `clients/` folder. Please open issues here.
 
 ## Why use it
 
 - **No duplicates.** Every event has a dedup id. A retry of the same batch is stored once. If two
-  producer replicas send the same event, Precog drops the second copy, and when a failover lets
+  producer replicas send the same event, Fiber drops the second copy, and when a failover lets
   both into the log, a `Consumer` (Rust or Go) still delivers it once within the dedup window,
   across node moves and a restart from its cursor. Readers through the HTTP door get the
   write path's best effort. The window costs the consumer about 45 B per id, up to
@@ -32,14 +32,7 @@ them back from any node, and pick up where you left off after a crash.
 | **Rust** | the nodes directly (native protocol) | [below](#rust-quickstart) |
 | **Go** | the nodes directly (native protocol) | [below](#go-quickstart) |
 
-Use Rust or Go when you run your own Precog cluster.
-<!-- agents -->
-Use TypeScript or Python when you have a Precog service URL and an API key: they speak the
-service's HTTP gateway, and the
-[quickstart](https://github.com/aperiodic-io/precog-core/blob/main/docs/QUICKSTART.md) gets you from a
-key to your first event in a few minutes ([TypeScript](https://github.com/aperiodic-io/precog-core/blob/main/docs/QUICKSTART.md#typescript),
-[Python](https://github.com/aperiodic-io/precog-core/blob/main/docs/QUICKSTART.md#python)).
-<!-- /agents -->
+Use Rust or Go when you run your own Fiber cluster.
 
 ## Rust quickstart
 
@@ -47,7 +40,7 @@ Add the crate (pin a commit of this repository):
 
 ```toml
 [dependencies]
-precog-client = { git = "https://github.com/aperiodic-io/precog-client", rev = "<commit>" }
+fiber-client = { git = "https://github.com/aperiodic-io/fiber-client", rev = "<commit>" }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
@@ -55,7 +48,7 @@ anyhow = "1"
 Write events, then read them:
 
 ```rust
-use precog_client::{Client, Start};
+use fiber_client::{Client, Start};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -98,66 +91,20 @@ code keeps working.
 | List or delete streams | `client.streams(prefix)`, `client.delete(stream)` |
 | Own a stream: one writer, fenced by a newer one | `client.own(stream)`, then `append`; `told()` waits (best effort, `TOLD_WAIT`) until readers read the last append |
 
-The types worth keeping around are `precog_client::{LogId, Addr, Cursor}`: a writer log's id, a
+The types worth keeping around are `fiber_client::{LogId, Addr, Cursor}`: a writer log's id, a
 node address and a reader's position.
 
-<!-- agents -->
-### Recipe: AI agents (mailboxes, request/reply, checkpoints)
-
-`precog_client::agent` gives you common agent patterns on top of the calls above. There's no
-extra protocol, only conventions.
-
-```rust
-use precog_client::agent::{self, Checkpoint, Message};
-
-// A mailbox: one stream per agent. Messages wait there while the agent is offline.
-let mut inbox = client.mailbox("acme", "a1").await?; // stream acme/agents/a1/inbox
-
-// Request/reply: the request id doubles as the dedup id, so resending a request is safe.
-let mut p = client.producer(&agent::inbox("acme", "a1"), "requester");
-p.message(&Message { id: "r-1".into(), reply_to: "acme/agents/me/replies".into(), body: body.into() });
-p.sync().await?;
-// The agent answers each request m by sending m.reply(answer) to m.reply_to. The requester waits:
-let answer = client.consumer_at("acme/agents/me/replies", Default::default()).reply("r-1").await?;
-
-// A session: an input stream and an output stream.
-let (input, output) = agent::session("acme", "s1"); // acme/sessions/s1/{in,out}
-
-// Checkpoints: after handling a poll, save where you are (and any state) to a compacted stream...
-let mut cp = client.producer("acme/agents/checkpoints", "agent-s1");
-cp.checkpoint("s1", &Checkpoint { stream: input.clone(), cursor: c.cursor().clone(), state });
-cp.sync().await?;
-// ...and after a restart, continue from the newest checkpoint.
-let c = match client.restore("acme/agents/checkpoints", "s1").await? {
-    Some(cp) => client.consumer_at(&cp.stream, cp.cursor),
-    None => client.consumer_at(&input, Default::default()),
-};
-```
-
-Good to know:
-- The checkpoint stream must be compacted in the nodes' config:
-  `"streams": {"acme/agents/checkpoints": {"compacted": true}}`. One stream can hold checkpoints
-  for many agents, one key each.
-- Save checkpoints between polls. After a crash, the events since the last checkpoint are read
-  again, so give anything the agent writes for them a dedup id (`Message::reply` reuses the
-  request's id for you).
-- Requests have no built-in timeout. Wrap the wait yourself, for example with
-  `tokio::time::timeout`.
-- `Consumer::reply` skips replies meant for other ids. Use one reply stream per requester with
-  one request at a time, or decode with `Message::decode` and match ids yourself.
-
-<!-- /agents -->
 ### Testing against a real cluster
 
-Turn on the `testkit` feature to start a real Precog cluster in Docker from your tests:
+Turn on the `testkit` feature to start a real Fiber cluster in Docker from your tests:
 
 ```toml
 [dev-dependencies]
-precog-client = { git = "https://github.com/aperiodic-io/precog-client", rev = "<commit>", features = ["testkit"] }
+fiber-client = { git = "https://github.com/aperiodic-io/fiber-client", rev = "<commit>", features = ["testkit"] }
 ```
 
 ```rust
-use precog_client::testkit::{Cluster, Options};
+use fiber_client::testkit::{Cluster, Options};
 use serde_json::json;
 
 let mut c = Cluster::new(
@@ -174,9 +121,9 @@ c.stop(0)?;  // node 0 keeps its data for its next start
 The containers are removed when the `Cluster` is dropped. You need `docker` on the `PATH` and a
 Linux host.
 - By default the nodes use the host's network, each on its own port.
-- If your tests run in a container on a docker network, set `PRECOG_TESTKIT_NETWORK=<network>`.
+- If your tests run in a container on a docker network, set `FIBER_TESTKIT_NETWORK=<network>`.
   The nodes join it and are reached by name.
-- To test against a different node image, set `PRECOG_TESTKIT_IMAGE`.
+- To test against a different node image, set `FIBER_TESTKIT_IMAGE`.
 
 ## Go quickstart
 
@@ -188,9 +135,9 @@ go get github.com/aperiodic-io/fiber-client/go
 ```
 
 ```go
-import precog "github.com/aperiodic-io/fiber-client/go"
+import fiber "github.com/aperiodic-io/fiber-client/go"
 
-cl, err := precog.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
+cl, err := fiber.Connect([]string{"tcp://node-0:7000", "tcp://node-1:7000"}, "my-token")
 
 // Write
 p := cl.Producer("orders", "checkout-service")
@@ -198,7 +145,7 @@ p.Send(timeUs, []byte("order-1001"), payload) // (time, dedup id, payload)
 err = p.Sync(ctx) // waits until every event sent so far is durable
 
 // Read, resuming from the group's last commit
-c, err := cl.Consumer(ctx, "orders", "billing", precog.Committed(precog.Beginning()))
+c, err := cl.Consumer(ctx, "orders", "billing", fiber.Committed(fiber.Beginning()))
 events, err := c.Poll(ctx, 1<<20)
 err = c.Commit(ctx)
 ```
@@ -208,8 +155,8 @@ Compacted streams work the same way: `p.Put(timeUs, key, value)` to write and
 
 ## Compatibility: upgrade nodes first
 
-Each version of these clients is tested against one Precog build: the commit named in
-`testkit::IMAGE`, published as `ghcr.io/aperiodic-io/precog:sha-<commit>`. A newer client may send
+Each version of these clients is tested against one Fiber build: the commit named in
+`testkit::IMAGE`, published as `ghcr.io/aperiodic-io/fiber:sha-<commit>`. A newer client may send
 requests an older node rejects. **Upgrade your nodes before you upgrade your readers.**
 
 ## Contributing
@@ -223,10 +170,10 @@ Running the tests here:
 
 ```sh
 cargo test --all-features              # unit, property and model tests; clusters need Docker
-cd go && PRECOG_NODE=/path/to/precog-node go test ./...
+cd go && FIBER_NODE=/path/to/fiber-node go test ./...
 ```
 
-The Go tests start real `precog-node` processes from the binary at `$PRECOG_NODE`. CI copies it
+The Go tests start real `fiber-node` processes from the binary at `$FIBER_NODE`. CI copies it
 out of the published image.
 
 ## License
